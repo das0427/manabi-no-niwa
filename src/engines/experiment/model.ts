@@ -183,7 +183,7 @@ export function circuitCurrent(c: Cond): number {
 }
 
 /**
- * モーターの回る長さ。速いときも普通のときも 3.5 秒ほど回って止まるよう、回数を決める。
+ * モーターの回る時間。速いときも普通のときも 3.5 秒ほど回って止まるよう、回数を決める。
  * 1回が1回転なので、止まる姿は 0° のまま。動きを減らす設定は回数を 1 にする（tokens.css）
  */
 export function motorSpin(current: number): {

@@ -341,9 +341,10 @@ describe('動き', () => {
       return parseFloat(m.animationDuration) * m.animationIterationCount;
     };
     expect(Number.isInteger(motorSpin(1).animationIterationCount)).toBe(true);
+    expect(Number.isInteger(motorSpin(2).animationIterationCount)).toBe(true);
     expect(Math.abs(t(1) - t(2))).toBeLessThan(0.3);
   });
-  it('Apparatus の key に見せている条件が入っている', () => {
+  it('Apparatus の key に見せている条件が入っている（ソースの文字列を見る）', () => {
     const src = readFileSync('src/engines/experiment/Apparatus.tsx', 'utf-8');
     expect(src).toContain('key={`${run}:${amp}:${swing}`}');
     expect(src).toContain('key={`${run}:${cur}:${rev}`}');

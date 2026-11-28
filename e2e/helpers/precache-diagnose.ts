@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 
 /**
- * 最初の準備の待ちが時間切れになったとき、失敗の文に添える「準備の様子」を集める。
+ * 準備の待ちで失敗したとき、失敗の説明に添える「準備の様子」を集める。
  * ページが閉じている・評価に失敗したときも投げず、その旨を返す。
  */
 export async function precacheDiagnose(page: Page): Promise<unknown> {

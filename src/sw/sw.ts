@@ -9,7 +9,8 @@
  * 方針（docs/architecture.md 7章）:
  *  - install: 版ごとのキャッシュ `mnw-<版ID>` に全件を取得。1 件でも失敗したら install 失敗（半端な版を使わない）
  *  - activate: 現在と「直前の版」以外の `mnw-*` を削除。clients.claim() は使わない
- *  - fetch: 同一オリジンの GET のみ。現在の版 → 直前の版 → ネットワーク。ナビゲーションは index.html
+ *  - fetch: 同一オリジンの GET のみ。現在の版 → 直前の版 → ネットワーク。画面へのナビゲーションは最初に index.html
+ *    （照合は、URL に ?… があるときだけ ignoreSearch を付ける。外れても付け直して探さない）
  *  - message: SKIP_WAITING / GET_VERSION
  *
  * 教材パック（docs/expansion/architecture.md 6.3、R#4 R#26）:
@@ -245,6 +246,16 @@ async function cleanupCaches(): Promise<void> {
 }
 
 const MATCH_OPTIONS = { ignoreSearch: true, ignoreVary: true } as const;
+const MATCH_OPTIONS_NO_SEARCH = { ignoreVary: true } as const;
+
+/**
+ * 照合の設定。問い合わせの文字列（?…）が無い URL は ignoreSearch を付けない
+ * （付けると、準備済みのキャッシュで 1 回 20ms 前後かかり、付けないと 0.2ms 未満）。
+ * 見つからないときに ignoreSearch 付きで照合し直すことはしない。
+ */
+function matchOptions(url: string): typeof MATCH_OPTIONS | typeof MATCH_OPTIONS_NO_SEARCH {
+  return url.includes('?') ? MATCH_OPTIONS : MATCH_OPTIONS_NO_SEARCH;
+}
 
 /** コアの packs.json から「パス → そのファイルを含むパックのキャッシュ名（コアに合う版）」を作る */
 let packOwnersPromise: Promise<Map<string, string[]>> | null = null;
@@ -286,19 +297,20 @@ function relativePath(url: string): string | null {
 }
 
 async function lookupPack(url: string): Promise<Response | undefined> {
+  const options = matchOptions(url);
   const tried = new Set<string>();
   const rel = relativePath(url);
   if (rel !== null) {
     for (const cacheName of (await getPackOwners()).get(rel) ?? []) {
       tried.add(cacheName);
-      const hit = await caches.match(url, { ...MATCH_OPTIONS, cacheName });
+      const hit = await caches.match(url, { ...options, cacheName });
       if (hit) return hit;
     }
   }
   // 他の版のパック（旧タブが自分の版のパックを読む場合）
   for (const cacheName of await caches.keys()) {
     if (!cacheName.startsWith(PACK_CACHE_PREFIX) || tried.has(cacheName)) continue;
-    const hit = await caches.match(url, { ...MATCH_OPTIONS, cacheName });
+    const hit = await caches.match(url, { ...options, cacheName });
     if (hit) return hit;
   }
   return undefined;
@@ -307,11 +319,12 @@ async function lookupPack(url: string): Promise<Response | undefined> {
 async function lookup(url: string): Promise<Response | undefined> {
   try {
     // caches.match + cacheName は、消えたキャッシュを空で作り直さない
-    const current = await caches.match(url, { ...MATCH_OPTIONS, cacheName: CACHE_NAME });
+    const options = matchOptions(url);
+    const current = await caches.match(url, { ...options, cacheName: CACHE_NAME });
     if (current) return current;
     const previous = await getPreviousName();
     if (previous) {
-      const hit = await caches.match(url, { ...MATCH_OPTIONS, cacheName: previous });
+      const hit = await caches.match(url, { ...options, cacheName: previous });
       if (hit) return hit;
     }
     return await lookupPack(url);
@@ -358,12 +371,14 @@ function isAppRoute(url: URL): boolean {
 }
 
 async function respond(request: Request, url: URL): Promise<Response> {
-  const cached = await lookup(url.href);
-  if (cached) return applyRange(request, cached);
-  if (request.mode === 'navigate' && isAppRoute(url)) {
+  // 画面への移動は、根の URL などがキャッシュに無く、コア・直前の版・パックを全部探して外れるため、最初に index.html を返す
+  const isNavigation = request.mode === 'navigate' && isAppRoute(url);
+  if (isNavigation) {
     const index = await lookup(scopeUrl('index.html'));
     if (index) return index;
   }
+  const cached = await lookup(url.href);
+  if (cached) return applyRange(request, cached);
   return fetch(request);
 }
 

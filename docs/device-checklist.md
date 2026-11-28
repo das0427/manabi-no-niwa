@@ -152,3 +152,10 @@ Windows では確かめられなかったこと（docs/expansion/single-instance
 - [ ] `flock` と `XDG_RUNTIME_DIR` がある環境で、アイコンを続けて押しても、窓が1つのままか
 - [ ] `~/.local/state/manabi-no-niwa/launch.log` の行（結果・試行の数・全画面）。`journalctl --user -b | grep "Buggy client"` の数
 - [ ] 保護者画面「データ」で、記録が、窓を前に出したあとも、新しい窓で開き直したあとも残っているか
+
+## serve.py の keep-alive で増えた確認
+Windows では確かめられなかったこと。
+- [ ] Python 3.10（Zorin OS 17）で配信できる。`python3 deploy/zorin/serve.py --self-test` が 0 で終わり、アプリが開く
+- [ ] 最初の準備の最中に `ss -tan '( sport = :8765 )'` を流すと、接続が数本で済む（以前は約1万600）。最初の準備にかかる時間を控える
+- [ ] 更新のあと配信が戻る（`ss -ltn` に 8765 がある）。ブラウザを開いたまま更新しても、アプリが続けて動く
+- [ ] 準備と更新のあと、`~/.local/state/manabi-no-niwa/serve.log` が増えない

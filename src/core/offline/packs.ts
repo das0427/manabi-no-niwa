@@ -420,11 +420,11 @@ async function doDownload(
   let next = 0;
   let failure: unknown = null;
   // 1ファイルごとに画面を描き直さないよう、知らせは 150ms に1回までにまとめる。
-  // まとめて残った分は、150ms 後に timer で知らせる。
+  // まだ知らせていない進みは、150ms 後に timer で知らせる。
   // 終わり・失敗は flush で必ずすぐ知らせる（最後の数を落とさない）
   let lastReport = now(); // 始まりの知らせは downloadPackFiles が出した直後
   let dirty = false; // まだ知らせていない進みがある
-  let timer: ReturnType<typeof setTimeout> | null = null; // まとめて残った分を時間で知らせる
+  let timer: ReturnType<typeof setTimeout> | null = null; // まだ知らせていない進みを時間で知らせる
   const stopTimer = () => {
     if (timer !== null) clearTimeout(timer);
     timer = null;
@@ -476,7 +476,7 @@ async function doDownload(
     await Promise.all(
       Array.from({ length: Math.min(CONCURRENCY, Math.max(1, entry.files.length)) }, worker),
     );
-    if (dirty) flush(); // まとめて残った最後の分（そろった数）を知らせる
+    if (dirty) flush(); // まだ知らせていない最後の進み（そろった数）を知らせる
     stopTimer();
     if (failure !== null) {
       throw failure instanceof PackDownloadError
@@ -502,8 +502,8 @@ async function doDownload(
     downloadedAt: Date.now(),
   });
   if (saveFailure !== null) {
-    // 記録を書けないと、読み直したあとも missing のままになる。失敗として知らせる
-    await caches.delete(name).catch(() => undefined);
+    // 記録を書けないと、読み直したあとも missing のままになる。失敗として知らせる。
+    // 照合を済ませたキャッシュは残す（次の起動で reconcilePacks が記録を作り直す）
     throw new PackDownloadError(packId, saveFailure, '取得の記録を保存できない');
   }
   // 新しい版がそろってから、同じパックの他の版を消す

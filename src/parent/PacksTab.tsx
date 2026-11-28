@@ -292,7 +292,7 @@ function PackRow({
   const error = getPackError(s.packId);
   const label = packLabel(s.packId);
   // 取得を終えて、状態の読み直しがまだのあいだは、取得済みとして扱う（古い状態のボタンを出さない）
-  const justFinished = !progress && isPackFinished(s.packId);
+  const justFinished = !progress && isPackFinished(s.packId) && s.state !== 'ready';
   const view: PackStatus = justFinished ? { ...s, state: 'ready', downloaded: null } : s;
   const state = view.state;
   return (

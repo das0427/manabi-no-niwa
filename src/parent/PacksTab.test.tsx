@@ -146,6 +146,14 @@ describe('PacksTab（きょうざい）', () => {
     expect(screen.getByTestId('pack-state-g1-math').textContent).toBe('取得済み');
   });
 
+  it('取得を終えたあと、読み直しが ready と日時を返したら、行は日時つきの取得済み', async () => {
+    await renderTab([st('g1-math', 'not-downloaded')]);
+    mocks.net.finished.add('g1-math');
+    mocks.statuses = [st('g1-math', 'ready')];
+    await act(async () => notify(true));
+    expect(screen.getByTestId('pack-state-g1-math').textContent).toMatch(/^取得済み（.+）$/);
+  });
+
   it('packLabel', () => {
     expect(packLabel('g3-sansu')).toBe('小3 算数');
     expect(packLabel('kanji-g12')).toBe('漢字（小1・小2）');

@@ -342,7 +342,7 @@ describe('取得・状態・削除', () => {
     ['QuotaExceededError', 'quota'],
     ['UnknownError', 'error'],
   ] as const)(
-    '取得の記録を書けない（%s）ときは %s で失敗し、作りかけを残さない',
+    '取得の記録を書けない（%s）ときは %s で失敗し、照合を済ませたキャッシュは残す',
     async (name, reason) => {
       const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(() => {
         throw new DOMException('書けない', name);
@@ -354,7 +354,7 @@ describe('取得・状態・削除', () => {
       }
       expect(getPackError('g1-math')).toBe(reason);
       expect(isPackFinished('g1-math')).toBe(false);
-      expect([...fakeCaches.store.keys()]).toEqual([]);
+      expect([...fakeCaches.store.keys()]).toEqual([packCacheName('g1-math', HASH_AB)]);
     },
   );
 

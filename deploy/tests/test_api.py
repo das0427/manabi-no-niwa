@@ -1,17 +1,21 @@
 # -*- coding: utf-8 -*-
 """窓口 /__manabi/update/… の守り・応答の見出し・supported:false（設計 5.3・5.4 節）"""
 import functools
+import http.client
 import json
 import os
+import socket
 import threading
 import unittest
 from unittest import mock
 
-from helpers import ServiceCase, http_call  # sys.path に deploy/zorin を足す（serve を読む前に）
+from helpers import ServiceCase, http_call, raw_http  # sys.path に deploy/zorin を足す（serve を読む前に）
 
 import serve  # noqa: E402
 
 PREFIX = "/__manabi/update/"
+BR = "\r\n"
+BRB = b"\r\n\r\n"
 
 
 class ApiCase(ServiceCase):
@@ -235,6 +239,112 @@ class EndpointTest(ApiCase):
             self.assertEqual(body["status"]["update"]["targetVersion"], "2.2.0")
             self.svc.join(60)
         self.assertEqual(self.call("GET", PREFIX + "status")[1]["update"]["phase"], "restarting")
+
+
+class KeepAliveTest(ApiCase):
+    """窓口の keep-alive: GET・HEAD は残り、POST などと、本文を読まずに断る道は、応答のあと閉じる"""
+
+    def request_bytes(self, method, path, extra=(), body=b"", post=True, port=None):
+        port = port or self.port
+        host = "127.0.0.1:%d" % port
+        lines = ["%s %s HTTP/1.1" % (method, path), "Host: " + host, "Sec-Fetch-Site: same-origin"]
+        if post:
+            lines += ["Origin: http://" + host, "Content-Type: application/json", "X-Manabi-Token: " + self.svc.token]
+        lines += list(extra)
+        return (BR.join(lines) + BR + BR).encode("latin-1") + body
+
+    def conn(self):
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+
+    def get_status(self, c, host=None, site="same-origin"):
+        c.putrequest("GET", PREFIX + "status", skip_host=True)
+        c.putheader("Host", host or "127.0.0.1:%d" % self.port)
+        c.putheader("Sec-Fetch-Site", site)
+        c.endheaders()
+        r = c.getresponse()
+        r.read()
+        return r
+
+    def test_status_gets_share_a_connection_and_are_guarded_every_time(self):
+        c = self.conn()
+        r = self.get_status(c)
+        self.assertEqual((r.status, r.will_close), (200, False))
+        local = c.sock.getsockname()
+        r = self.get_status(c, site="cross-site")  # 2 回目も毎回確かめる
+        self.assertEqual(r.status, 403)
+        c.close()
+        c = self.conn()
+        self.get_status(c)
+        self.assertEqual(c.sock.getsockname() != local, True)
+        r = self.get_status(c, host="evil.example")
+        self.assertEqual(r.status, 403)  # 窓口の 403 は send_json なので接続は残るが、次の要求も確かめる
+        self.assertEqual(self.get_status(c).status, 200)
+        c.close()
+
+    def test_valid_post_closes_and_trailing_bytes_are_not_a_request(self):
+        body = b"{}"
+        follow = self.request_bytes("GET", PREFIX + "status", post=False)
+        got, closed = raw_http(self.port, self.request_bytes("POST", PREFIX + "check", ["Content-Length: 2"], body + follow))
+        self.assertTrue(closed)
+        self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
+        self.assertTrue(got.startswith(b"HTTP/1.1 202"), got[:30])
+        self.assertEqual(got.lower().split(BRB, 1)[0].count(b"connection: close"), 1)
+
+    def test_refusals_without_reading_the_body_close(self):
+        follow = self.request_bytes("GET", PREFIX + "status", post=False)
+        cases = {
+            "too big": (self.request_bytes("POST", PREFIX + "check", ["Content-Length: 4097"], follow), b"HTTP/1.1 413"),
+            "chunked": (self.request_bytes("POST", PREFIX + "check", ["Transfer-Encoding: chunked"], follow), b"HTTP/1.1 400"),
+            "OPTIONS": (self.request_bytes("OPTIONS", PREFIX + "status", ["Content-Length: 0"], follow, post=False), b"HTTP/1.1 405"),
+            "PUT": (self.request_bytes("PUT", PREFIX + "status", ["Content-Length: 0"], follow, post=False), b"HTTP/1.1 405"),
+        }
+        for name, (payload, expected) in cases.items():
+            with self.subTest(name):
+                got, closed = raw_http(self.port, payload)
+                self.assertTrue(closed, got)
+                self.assertTrue(got.startswith(expected), got[:40])
+                self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
+
+    def test_head_status_is_405_without_a_body_and_keeps_the_connection(self):
+        c = self.conn()
+        c.putrequest("HEAD", PREFIX + "status", skip_host=True)
+        c.putheader("Host", "127.0.0.1:%d" % self.port)
+        c.putheader("Sec-Fetch-Site", "same-origin")
+        c.endheaders()
+        r = c.getresponse()
+        self.assertEqual((r.status, r.read(), r.will_close), (405, b"", False))
+        self.assertEqual(self.get_status(c).status, 200)
+        c.close()
+
+    def test_expect_100_continue_has_no_extra_headers(self):
+        body = b"{}"
+        payload = self.request_bytes("POST", PREFIX + "check", ["Content-Length: 2", "Expect: 100-continue"])
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(payload)
+        interim = b""
+        while BRB not in interim:
+            interim += sock.recv(4096)
+        self.assertEqual(interim, b"HTTP/1.1 100 Continue" + BRB)
+        sock.sendall(body)
+        rest = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            rest += chunk
+        self.assertTrue(rest.startswith(b"HTTP/1.1 202"), rest[:30])
+
+    def test_unsupported_place_reads_the_body_then_refuses_and_closes(self):
+        server = self.start(None, "custom-dir")
+        port = server.server_address[1]
+        follow = self.request_bytes("GET", PREFIX + "status", post=False, port=port)
+        payload = self.request_bytes("POST", PREFIX + "check", ["Content-Length: 2"], b"{}" + follow, port=port)
+        got, closed = raw_http(port, payload)
+        self.assertTrue(closed)
+        self.assertTrue(got.startswith(b"HTTP/1.1 404"), got[:30])
+        self.assertIn(b"unsupported", got)
+        self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
 
 
 class StaticAndUnsupportedTest(ApiCase):

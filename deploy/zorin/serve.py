@@ -13,6 +13,8 @@
   そのため 8765 から変えない（--port はテスト用）。
 - ポートが使用中のときは、別のポートへ逃げずに終了する（終了コード 3）。
 - アクセスログは出さない。
+- HTTP/1.1 の keep-alive で配る（事前保存の約1万600件で接続を作り続けないため）。何もしない接続は 30 秒で閉じる。
+  GET・HEAD 以外と、本文を持つ要求と、エラー応答は、応答のあと接続を閉じる（読み残した本文を次の要求として読まないため）。
 - /__manabi/health は {"app":"manabi-no-niwa","version":...} を返す。
   別のアプリがポートを使っていないかを、起動スクリプトが確認するために使う。
 - /__manabi/update/ は更新の窓口（deploy/zorin/mnwupdate/。docs/expansion/updater-design.md）。
@@ -93,6 +95,8 @@ MIME_TYPES = {
 NO_CACHE_NAMES = {"index.html", "sw.js", "version.json"}
 NO_CACHE_SUFFIXES = (".webmanifest",)
 IMMUTABLE = "public, max-age=31536000, immutable"
+# 何もしていない接続を閉じるまでの秒数。送る途中の sendall 1 回の上限も兼ねる
+IDLE_TIMEOUT = 30
 
 
 def read_version(directory):
@@ -108,6 +112,29 @@ def read_version(directory):
 class Handler(SimpleHTTPRequestHandler):
     server_version = "ManabiServe"
     sys_version = ""
+    protocol_version = "HTTP/1.1"
+    timeout = IDLE_TIMEOUT  # StreamRequestHandler.setup() が settimeout する
+    disable_nagle_algorithm = True  # 見出しと本文を別々に送るため、遅延 ACK と重なって止まらないように
+    # wbufsize は 0 のまま（socketserver の注釈どおり、0 以外のときだけ flush が要る）
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # keep-alive は本文の無い HTTP/1.1 の GET・HEAD だけ。読み残した本文を次の要求として読まない
+        if (
+            self.command not in ("GET", "HEAD")
+            or self.request_version != "HTTP/1.1"
+            or "Transfer-Encoding" in self.headers
+            or any(v.strip() != "0" for v in self.headers.get_all("Content-Length", ()))
+        ):
+            self.close_connection = True
+        return True
+
+    def handle_expect_100(self):
+        # 中間の応答には見出しを足さない（end_headers の足し分と閉じる判定を通さない）
+        self.send_response_only(100)
+        super(SimpleHTTPRequestHandler, self).end_headers()
+        return True
 
     def log_message(self, format, *args):  # noqa: A002 - 静かに動かす
         pass
@@ -142,6 +169,8 @@ class Handler(SimpleHTTPRequestHandler):
         self._cache_sent = False
         self._nosniff_sent = False
         self._corp_sent = False
+        self._length_sent = False
+        self._conn_sent = False
         super().send_response(code, message)
 
     def send_header(self, keyword, value):
@@ -152,6 +181,10 @@ class Handler(SimpleHTTPRequestHandler):
             self._nosniff_sent = True
         elif name == "cross-origin-resource-policy":
             self._corp_sent = True
+        elif name == "content-length":
+            self._length_sent = True
+        elif name == "connection":
+            self._conn_sent = True
         super().send_header(keyword, value)
 
     def end_headers(self):
@@ -171,6 +204,16 @@ class Handler(SimpleHTTPRequestHandler):
             # ほかのサイトのページが img・script・audio で読み込めないようにする（入っているか・版を調べさせない）。
             # 同じ出どころ（このアプリ自身の読み込み・サービスワーカー）には効かない
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        status = getattr(self, "_status", 200)
+        if (
+            not getattr(self, "_length_sent", False)
+            and self.command != "HEAD"
+            and status >= 200
+            and status not in (204, 304)
+        ):
+            self.close_connection = True  # 長さの分からない応答は閉じて終わりを示す
+        if self.close_connection and not getattr(self, "_conn_sent", False):
+            super().send_header("Connection", "close")
         super().end_headers()
 
     def send_head(self):
@@ -234,10 +277,12 @@ class Handler(SimpleHTTPRequestHandler):
         updater = getattr(self.server, "update_service", None)
         port = self.server.server_address[1]
         try:
+            data = None
             if self.command == "POST":
-                self.connection.settimeout(15)  # 本文を送ってこない相手で止まらない
+                self.connection.settimeout(15)  # 本文を送ってこない相手で止まらない（POST は閉じるので他の要求に残らない）
+                if api is not None:
+                    data = api.read_body(self.headers, self.rfile)  # 断る道でも本文を読み終えてから答える
             if updater is not None and api is not None:
-                data = api.read_body(self.headers, self.rfile) if self.command == "POST" else None
                 status, body = api.respond(updater, self.command, self.path, self.headers, data, port)
             else:
                 reason = getattr(self.server, "update_reason", None) or "updater-error"

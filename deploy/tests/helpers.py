@@ -530,6 +530,33 @@ def http_call(port, method, path, headers=None, body=None, host=None):
         conn.close()
 
 
+def raw_http(port, payload, timeout=2.0, stop_after=None):
+    """生のバイトを送り、閉じられるか時間切れまで受ける。-> (受けたバイト, 相手が閉じたか)。
+    stop_after に bytes を渡すと、それが揃った時点で（閉じなくても）返す"""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    got = b""
+    closed = False
+    try:
+        sock.sendall(payload)
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                break
+            except ConnectionError:
+                closed = True
+                break
+            if not chunk:
+                closed = True
+                break
+            got += chunk
+            if stop_after is not None and stop_after in got:
+                break
+    finally:
+        sock.close()
+    return got, closed
+
+
 def wait_until(check, timeout=30.0, interval=0.1, message="timeout"):
     end = time.monotonic() + timeout
     while time.monotonic() < end:

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """偽の GitHub と、一時の置き場の本物の serve.py（別プロセス）で、窓口だけを使って 2.1.0 → 2.2.0 を通す（設計 11.1 節）"""
+import http.client
 import json
 import os
 import subprocess
@@ -130,11 +131,22 @@ class IntegrationTest(SandboxCase):
         self.assertEqual({p["kind"]: p["changed"] for p in latest["parts"]}, {"main": True, "audio-g1-g2": False, "audio-g3-g4": True})
         self.assertEqual(latest["downloadBytes"], self.new.part("main").bytes + self.new.part("audio-g3-g4").bytes)
 
+        # 更新のあいだ keep-alive の接続を 1 本持っておく（再起動で閉じられる。閉じる仕組みは足していない）
+        held = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        self.addCleanup(held.close)
+        held.request("GET", "/__manabi/update/status", headers={"Sec-Fetch-Site": "same-origin"})
+        first = held.getresponse()
+        first.read()
+        self.assertFalse(first.will_close)
+
         code, body = client.post("apply", {"version": "2.2.0"})
         self.assertEqual((code, body["ok"]), (202, True))
         self.assertIn(body["status"]["update"]["phase"], ("downloading", "extracting", "testing", "switching", "restarting"))
         status = self.poll(lambda s: s["current"]["version"] == "2.2.0" and s, 90, "新しい serve.py に切り替わりません")
 
+        with self.assertRaises((OSError, http.client.HTTPException)):  # 持っていた接続は、古いプロセスと一緒に閉じられた
+            held.request("GET", "/__manabi/update/status", headers={"Sec-Fetch-Site": "same-origin"})
+            held.getresponse().read()
         self.assertEqual(status["update"]["phase"], "done", status["update"])
         self.assertEqual(status["update"]["targetVersion"], "2.2.0")
         self.assertEqual((status["lastApplied"]["version"], status["lastApplied"]["from"]), ("2.2.0", "2.1.0"))

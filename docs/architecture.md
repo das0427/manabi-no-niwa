@@ -238,7 +238,7 @@ interface VocabItem {
 - 合成文: 「りんごを 3こ ください」は `['shop.order.item.apple', 'count.ko.3', 'shop.please']` のように部品をつなぐ。
 - 生成: `npm run voice:script` が台本を `voice/script.json` に出力 → `npm run voice:build` が Open JTalk で `public/audio/<key>.mp3` と `manifest.json` を差分生成（docs/assets-pipeline.md）。
 - 実行時: `AudioEngine.play(keys)` は、再生中の列を止めてから新しい列を順に再生する。返り値の Promise は「最後まで再生」か「止められた」で解決する。
-- 持つ量: デコード済みの音声は、バイト数（長さ × チャンネル数 × 4）の合計が 32 MiB を超えたら、使っていない古いものから外す（LRU。最後に `play` した列の声は外さない）。外れた声は次に鳴らすとき取り直す。取得に失敗した印も 30 秒で忘れ、あとで届いた教材パックの声が鳴るようにする。
+- 持つ量: デコード済みの音声は、バイト数（1 チャンネルのサンプル数 × チャンネル数 × 4）の合計が 32 MiB を超えたら、最後に使ったのが古いものから外す（LRU）。最後に `play` した列の声は外さない。外れた声は次に鳴らすとき取り直す。取り直しは、Service Worker に制御されている画面ではキャッシュから済む。制御されていない画面（初めて開いた画面）では配信へ取りに行き、配信に届かないときは代わりの読み上げになる。取得やデコードに失敗したことも 30 秒で忘れ、あとで届いた教材パックの声が鳴るようにする。
 - 停止: ルート変更、`visibilitychange`（hidden）、`pagehide` で `stopAll()`。
 - 欠損時: mp3 が取得できないキーは、`speechSynthesis`（端末の中で読む日本語の声＝`localService` が true のものがあるとき。ネットワークの声は読む文を外へ送るので使わない。DESINGN.md 9章）で読み上げ。それもなければ無音で進み、`audioHealth` を `degraded` にして保護者画面に表示。
 

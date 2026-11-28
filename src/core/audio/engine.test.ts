@@ -576,6 +576,57 @@ describe('audio engine: decoded audio cache (LRU)', () => {
     expect(fetched).toHaveLength(5);
   });
 
+  it('drops the excess left by a long sequence once a play of cached voices replaces it', async () => {
+    const { engine, fetched } = await setupBig();
+    const p = engine.play(['num.1', 'num.2', 'num.3', 'num.4', 'num.5']);
+    await vi.advanceTimersByTimeAsync(5000);
+    await p;
+    expect(engine.__cacheStats().bytes).toBeGreaterThan(DECODED_CACHE_MAX_BYTES);
+    await playKey(engine, 'num.5'); // cache hit only: no decode happens, so only play can evict
+    expect(engine.__cacheStats().bytes).toBeLessThanOrEqual(DECODED_CACHE_MAX_BYTES);
+    expect(fetched).toHaveLength(5);
+  });
+
+  it('does not evict a voice that is still loading, and does not refetch it', async () => {
+    const { engine, ctx, fetched } = setup();
+    const gate = { release: () => {} };
+    let calls = 0;
+    ctx.decodeAudioData.mockImplementation(async () => {
+      if (calls++ === 0) {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+      }
+      return BIG;
+    });
+    await engine.unlock();
+    void engine.play(['num.1', 'num.2', 'num.3', 'num.4', 'num.5', 'num.6']);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(engine.__cacheStats().items).toBe(5); // num.2-6 decoded; num.1 (the oldest) is still loading
+    await playKey(engine, 'num.6'); // recent keys change: evicts down to the limit
+    expect(engine.__cacheStats().items).toBe(4); // num.2 went
+    const again = engine.play('num.1'); // still loading: waits for the same fetch
+    await vi.advanceTimersByTimeAsync(10);
+    gate.release();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await again).toBe('done');
+    expect(fetched.filter((u) => u.endsWith('/num.1.mp3'))).toHaveLength(1);
+  });
+
+  it('fetches once when the same voice is queued twice right after a failure is forgotten', async () => {
+    const missing = ['num.9'];
+    const { engine, fetched } = setup({ missing });
+    await engine.unlock();
+    await playKey(engine, 'num.9');
+    expect(fetched).toHaveLength(1);
+    missing.length = 0;
+    await vi.advanceTimersByTimeAsync(FAILURE_TTL_MS);
+    const p = engine.play(['num.9', 'num.9']);
+    await vi.advanceTimersByTimeAsync(2000);
+    await p;
+    expect(fetched).toHaveLength(2);
+  });
+
   it('forgets a failure after a while and refetches (a pack that arrives later sounds)', async () => {
     const missing = ['num.9'];
     const { engine, ctx, speech, fetched } = setup({ missing });

@@ -138,6 +138,9 @@ export interface AudioEngine extends AudioApi {
 
 const noop = () => {};
 
+/** 単調に進む時計（ミリ秒）。端末の時計合わせで戻らない */
+const now = (): number => performance.now();
+
 function bufferBytes(b: AudioBufferLike): number {
   return b.length * b.numberOfChannels * 4;
 }
@@ -189,17 +192,18 @@ export function createAudioEngine(deps: AudioDeps): AudioEngine {
 
   // ---- 読み込み ----
   // Map の並びを使った LRU（先頭が最も古い。使うたびに末尾へ移す）。
-  // アプリの共通の声（app.*）も特別扱いしない: よく鳴るので LRU で残りやすく、外れても
-  // 取り直しは Service Worker のキャッシュから速く済む。固定すると上限を守れなくなる。
+  // アプリの共通の声（app.*）も特別扱いしない: よく鳴るので LRU で残りやすい。固定すると上限を守れなくなる。
+  // 外れた声は、次に鳴らすとき取り直す。Service Worker に制御されている画面ならキャッシュから速く済む。
+  // 制御されていない画面（初めて開いた画面）では配信へ取りに行き、届かないときは代わりの読み上げになる。
   const buffers = new Map<string, CacheEntry>();
   let cachedBytes = 0;
   /** いちばん新しい play の声のキー。鳴っている最中・直前に鳴らしたものとして外さない */
   let recentKeys: ReadonlySet<string> = new Set();
 
   function evict(): void {
-    const now = Date.now();
+    const t = now();
     for (const [k, e] of buffers) {
-      if (e.failedAt !== null && now - e.failedAt >= FAILURE_TTL_MS) buffers.delete(k);
+      if (e.failedAt !== null && t - e.failedAt >= FAILURE_TTL_MS) buffers.delete(k);
     }
     for (const [k, e] of buffers) {
       if (cachedBytes <= DECODED_CACHE_MAX_BYTES) break;
@@ -212,7 +216,7 @@ export function createAudioEngine(deps: AudioDeps): AudioEngine {
   function getBuffer(key: string): Promise<AudioBufferLike | null> {
     const hit = buffers.get(key);
     if (hit) {
-      if (hit.failedAt === null || Date.now() - hit.failedAt < FAILURE_TTL_MS) {
+      if (hit.failedAt === null || now() - hit.failedAt < FAILURE_TTL_MS) {
         buffers.delete(key);
         buffers.set(key, hit); // 使った順を更新
         return hit.promise;
@@ -236,7 +240,7 @@ export function createAudioEngine(deps: AudioDeps): AudioEngine {
           cachedBytes += entry.bytes;
           evict();
         } else {
-          entry.failedAt = Date.now();
+          entry.failedAt = now();
         }
       }
       return buf;
@@ -463,6 +467,7 @@ export function createAudioEngine(deps: AudioDeps): AudioEngine {
     }
     const myGen = gen;
     recentKeys = new Set(keys);
+    evict(); // 前の列で上限を超えた分は、この列に入らない声から外す
     patch({ speaking: true, currentKeys: keys });
     for (const k of keys) void getBuffer(k);
     return new Promise<'done' | 'stopped'>((resolve) => {

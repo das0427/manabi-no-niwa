@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   checkExperiment,
@@ -319,5 +320,12 @@ describe('見本', () => {
       expect(experimentAnswerText(s), s.id).not.toBe('');
       for (const t of experimentTexts(s)) expect(findBareKanji(t), t).toEqual([]);
     }
+  });
+});
+
+describe('動き', () => {
+  it('experiment.css に止まらない動き（infinite）がない', () => {
+    const css = readFileSync('src/engines/experiment/experiment.css', 'utf-8');
+    expect(css).not.toMatch(/infinite/);
   });
 });

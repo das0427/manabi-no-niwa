@@ -471,7 +471,7 @@ serve.py の変更:
 - 合言葉は `GET status` の本文で渡す。ほかのサイトのページは同一オリジンの決まり（SOP）で本文を読めない（CORS を許可しない）。DNS rebinding は `Host` で断る。JSON の `Content-Type` と独自の見出し `X-Manabi-Token` があるので、ほかのサイトからの送信はプリフライトになり、serve.py は許可を返さないため届かない。
 - 同じパソコンのほかのプログラム（curl など）は、合言葉を読めるので呼べる。それは守らない（範囲外）。**同じパソコンのほかの OS の利用者（子供用のアカウント・ゲストなど）のプログラムも、127.0.0.1 の窓口につながる**ので同じ（16 章 A3）。呼ばれてもできるのは「公式の最新版への更新」「自動の確認のオン・オフ」「確認」「中止」だけ。
 - 状態の応答は JSON（`nosniff`）なので、`<script src>` で読まれても実行されない。
-- serve.py は HTTP/1.1 の keep-alive で動く。接続を残すのは、本文の無い HTTP/1.1 の GET と HEAD だけ。GET・HEAD 以外と、本文の見出し（`Content-Length` が 0 でない・`Transfer-Encoding`）を持つ要求と、エラー応答は、応答のあと接続を閉じる。本文を読まずに断る道で読み残したバイトを、次の要求として読まないため。1つの接続の中でも、要求ごとに上の守りを毎回確かめる。`Content-Length` の無い応答（1xx・204・304・HEAD を除く）も閉じる。何もしない接続は30秒で閉じる。
+- serve.py は HTTP/1.1 の keep-alive で動く。接続を残すのは、本文の無い HTTP/1.1 の GET と HEAD だけ。GET・HEAD 以外の要求と、本文があることを示す見出し（0 でない `Content-Length`、`Transfer-Encoding`）が付いた要求と、壊れた見出しの行がある要求は、応答のあと接続を閉じる。本文を読まずに断る道で読み残したバイトを、次の要求として読まないため。エラーの応答は書き分ける。静的な配信のエラー（`send_error`）は閉じる。更新の窓口のエラー（JSON）は、GET・HEAD なら接続を残し、次の要求も毎回同じ守りで確かめる。1つの接続の中でも、要求ごとに上の守りを毎回確かめる。`Content-Length` の無い応答（1xx・204・304 と、HEAD への応答を除く）も閉じる。送る本文は `Content-Length` の長さまでにして、ファイルが縮んで足りなかったときも閉じる。何もしない接続は30秒で閉じる。
 - **枠（iframe）への埋め込みを断る**（16 章 S2。クリックジャッキング）: serve.py は**すべての応答**（静的なファイル・health・窓口・エラー）に `X-Frame-Options: DENY`・`Content-Security-Policy: frame-ancestors 'none'`・`Cross-Origin-Opener-Policy: same-origin` を付ける。index.html の CSP は meta なので `frame-ancestors` が効かない（仕様）ため、見出しで送る（ほかの決まりは meta のまま。見出しの CSP は `frame-ancestors` だけなので、meta の決まりと重ねても何も緩まない）。枠の中のアプリが送る POST は Origin も Sec-Fetch-Site も正しく、合言葉も読めるので、上の 5 つの守りでは区別できないため。
   - アプリ側でも、ほかのページの枠の中（`window.self !== window.top`）では保護者ゲートを開かず（`src/app/ParentGate.tsx`）、窓口へ POST しない（`src/core/offline/updater.ts` の `post()` が `framed` を返す）。配り方が serve.py でないとき（開発サーバー・ほかの静的サーバー）の備え。
 - **すべての応答に `Cross-Origin-Resource-Policy: same-origin` を付ける**（16.2 api-5）。以前は窓口の応答（`send_json`）にしか付いておらず、静的なファイルは、ほかのサイトのページが `<img>`・`<script>`・`<audio>` で読み込めた（中身は読めないが、アプリが入っていることと、ハッシュ付きの資産名から版を調べられる）。同じ出どころ（アプリ自身の読み込み・Service Worker・音声・フォント）には効かない。窓口が先に付けたときは二重にしない。Firefox では確かめていない（17.2）。
@@ -578,8 +578,9 @@ zip の各項目（`zipfile.ZipInfo`）について確かめ、1つでも合わ�
    - **Windows**（試験だけ）: `os.execv` は引数の扱いが不確かなので、`subprocess.Popen([...])` で新しいプロセスを起動して自分は終了コード 0 で終わる（PID は変わる。e2e は状態の `server.pid` で後片付けする）。
    - `<app>` は起動したときに求めた置き場の `app`（入れ替えのあとは新しい版の serve.py を指す）。
 3. exec が失敗した（ふつう起きない）ときは終了コード 1 で終わる（systemd なら `Restart=on-failure` で新しい版が起動する。manabi.sh なら次にアイコンを開いたときに起動する）。
-4. 再起動のとき、keep-alive の接続が残っていても、閉じる仕組みは足さない。Linux は exec で、accept したソケットも閉じる（引き継がない）。Windows は、待ち受けを閉じたあとで、accept した接続が開いたままでも、別のプロセスが同じポートに bind できた（開発機で試した）。残った接続には、終わるまでの数ミリ秒のあいだ古いスレッドが答える。
-5. 新しい serve.py は、ポートを取れなかったら今までどおり終了コード 3 で終わる（ほぼ同時に manabi.sh が起動した別の serve.py が先に取った場合。そちらも新しい版なので問題ない）。
+4. 新しい serve.py は、ポートを取れなかったら今までどおり終了コード 3 で終わる（ほぼ同時に manabi.sh が起動した別の serve.py が先に取った場合。そちらも新しい版なので問題ない）。
+
+- 再起動のとき、keep-alive の接続が残っていても、閉じる仕組みは足さない。Windows は、待ち受けを閉じたあとで、accept した接続が開いたままでも、別のプロセスが同じポートに bind できた（開発機で試した）。Linux は exec で、accept したソケットも閉じる見込み（ソースと文書からの判断で、確かめていない。`npm run test:py:sh` の test_integration と、device-checklist.md の項目で確かめる）。残った接続には、終わるまでの数ミリ秒のあいだ古いスレッドが答える。
 
 ### 5.11 状態ファイルと、途中で止まったときの片付け
 
@@ -843,12 +844,17 @@ serve.py が起動したときの片付け（`service.start()` の中。重い�
 | test_install_sh.py（U4） | Git Bash があるときだけ（無ければ skip）。一時の HOME で `bash install.sh --yes` → 置き場の形（4 章）、`parts/`・`mnwupdate/` がある、`app.prev`・`app.next`・`update` が無い。もう一度実行（版を変えた配布物）→ 入れ替わる・残り物が無い。`uninstall.sh --yes` → `app`・`app.prev`・`update`・`~/.config/manabi-no-niwa` が消える。`python3` は試験が作る小さなシェルスクリプト（今の Python を呼ぶ）で用意する |
 
 3回目の点検（16.2）で足した試験（どれも、直しを外すと落ちることを確かめた）:
-- test_serve.py（KeepAliveTest）: 同じ接続で GET・HEAD が続けて通る／エラー・POST などは `Connection: close` が1つだけ付いて閉じる／本文を持つ GET の後ろの要求は読まない／30秒の時間切れ（試験では短くする）で記録が出ない／TCP_NODELAY。test_api.py（KeepAliveTest）: 窓口の GET は毎回守りを確かめる／POST・本文を読まずに断る道は閉じる／`Expect: 100-continue` の応答に見出しが付かない。test_integration.py: 更新のあいだ持っていた接続が、再起動で閉じられる。
 - test_serve.py: NUL・符号にできない文字を含むパスが GET・HEAD とも 404 で標準エラーが空（BadPathTest）／予期しない例外は型名 1 行（パス・ログイン名なし）／全応答に `Cross-Origin-Resource-Policy` が 1 つ付き、同じ出どころの読み込みは 200（FrameHeadersTest）／自己検査の失敗の説明にパスが出ない（BriefErrorTest）／`--check-update` の深い入れ子は `bad-manifest` で Traceback なし。
 - test_fetch.py: 満杯のあと `.part`・`.part.json` が無い・続きからの `.part` も消える・`.part.json` の書き込み中の満杯・切れたときは `.part` を残す／深い入れ子の版の情報／形の壊れた `Location` が 301・302・303・307・308 すべてで `redirect-host`。
 - test_service.py: 取得の途中・組み立ての途中の満杯で `downloads` が空（本物の取得役と偽の GitHub と ENOSPC で、次の確認・起動し直しのあとも戻らない）／深い入れ子の `state.json` は `idle`。
 - test_install.py: 壊れた deflate・壊れた部品の印は `unsafe-zip`／失敗の説明が `<DATA>`・`~` に置き換わる／`prune_downloads(…, [])`／`remove_tree` がリンクの先に `chmod` しない（RemoveTreeLinkTest）。test_manifest.py: 深い入れ子は `bad-manifest`。
 - test_install_sh.py: 入れ替えの前後の `sync` の順・`switch-broken` を先に戻す・戻せないとき止まる・「残してあります」の出し分け。test_manabi_sh.py・test_mnwwindow.py: `--browser` と時間切れ（single-instance-design.md 5.1）。
+
+serve.py の keep-alive で足した試験（next/keepalive）:
+- test_serve.py（KeepAliveTest）: 同じ接続で GET・HEAD が続けて通る／静的な配信のエラー・POST などは `Connection: close` が1つだけ付いて閉じる／HTTP/1.0 に `Connection: keep-alive` を付けた要求も閉じ、`Connection: close` が1つだけ付く／本文を持つ GET の後ろの要求は読まない／壊れた見出しの行があると閉じる／送る途中でファイルが伸びても `Content-Length` の長さまでしか送らず、次の応答が壊れない／縮んで足りなかったときは閉じる／時間切れ（試験では短くする）で記録が出ない／`Handler.timeout` と `IDLE_TIMEOUT` が30秒／TCP_NODELAY。
+- test_api.py（KeepAliveTest）: 窓口の GET は毎回守りを確かめ、窓口のエラー（JSON）は接続を残す／POST・本文を読まずに断る道は閉じる／本文を読み終えてから断る（見出しだけ送ると応答はまだ来ず、本文を送ってから 404 が届く）／`Expect: 100-continue` の応答に見出しが付かない。
+- test_integration.py: 更新のあいだ持っていた接続が、再起動で閉じられる（30秒の時間切れで閉じたのか、再起動で閉じたのかは区別していない）。
+- 直しを外すと落ちることは、新しく足した3件（ファイルが伸びる・縮む、壊れた見出しの行）だけ、古い serve.py で落ちることを見た。ほかは外して確かめていない。
 
 ### 11.2 vitest（U2・U3）
 

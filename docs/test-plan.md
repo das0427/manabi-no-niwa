@@ -79,7 +79,7 @@
 | E-17 | 動きを減らす: `prefers-reduced-motion` をエミュレートし、うさぎの歩行などが一度に表示される | FB-07 |
 | E-18 | 保護者画面: 未実施／むずかしそう／そうさに とまどった の表示が分かれる | PA-04, PA-09 |
 | E-19 | 更新時に旧タブが開いたまま: 旧タブで未読込のモードを開ける（直前の版のキャッシュ） | OF-05 |
-| E-20 | 配信スクリプト `deploy/zorin/serve.py`: 127.0.0.1 のみで待ち受け、MIME（.webmanifest .woff2 .mp3 .js）と Cache-Control、識別用の `/__manabi/health`、HTTP/1.1 の keep-alive（本文の無い GET・HEAD だけ接続を残し、何もしない接続は30秒で閉じる） | IN-03 |
+| E-20 | 配信スクリプト `deploy/zorin/serve.py`: 127.0.0.1 のみで待ち受け、MIME（.webmanifest .woff2 .mp3 .js）と Cache-Control、識別用の `/__manabi/health` | IN-03 |
 | E-21 | 自動更新（`e2e/update.spec.ts`。chromium だけ。`npm run e2e:update`。本物のビルド 2 つ・本物の serve.py・偽の GitHub。12 件）: 2.1.0 → 自動の確認 →「更新する」1 回 → 2.2.0（記録・教材パックが残る、変わらない音声の zip は取らない、書いたのは決めた場所だけ、ブラウザは配信以外へ通信しない）。音声の部品も変わる版・途中で切れたら続きから・sha256 違い・電源断のあと続きから・新しい serve.py が動かない・空き容量不足・ほかのオリジンのページ・ほかのページの枠（iframe）・許可外のホストへの転送・自動の確認のオフ・窓口の無い配信 | IN-06〜13, BC-03 |
 | E-22 | 二重起動の防止（`e2e/single-instance.spec.ts`。chromium・firefox。15 件ずつ）: 2つ目を開くと1つ目が閉じ、2つ目は起動画面から始まる／画面を移した窓は「べつの まどで ひらいています」になり、記録を書かない／［この まどで ひらく］で引き継ぎ直せる／おえかきの保存を待ってから引き継ぐ（PNG づくりが遅くても）／3つ続けて開いても残るのは1つ／引き下がった窓は、使っている窓が閉じられたら起動画面に戻る／「戻る」で使っている窓を追い出さない／引き継いだ画面だけ、「はじめる」で全画面にする（1回）／Web Locks が無い・試験の旗があるときは守りなし／`page.reload()` を5回続けても毎回ふつうに始まる／`?retired=1` は音・記録・Service Worker・教材に触れない／新しい2つの画面の見た目（4つの大きさ）／外部通信なし | OP-07, IN-14, IN-15, BC-03 |
 
@@ -91,7 +91,7 @@
 - 見本パック入りの組み立ては、`test.beforeAll` でワーカーごとに一度だけ行う。vite には public を写させず（`copyPublicDir: false`）、組み立てたあとで public の音声以外を写し、音声はつないで入れ、`finalizeDist` で作り直す。
 - 全件の事前保存の待ちは、保存するファイルの数から決める（`precacheWait`。1ファイル10ミリ秒で、下限は直す前の待ち: offline 30秒・packs 60秒。音声を置かないビルドはコアが 2,375 ファイルで、offline の 3,000・packs の 6,000 より少ないので下限のまま）。テストの制限には、延びた待ち（待ち − 下限）を全件の事前保存の回数だけ足す（`precacheExtra`）。
 - 写しを変える補助（`prepareDist` の addFiles・removeFiles・breakFiles、packs.spec の breakA）は、つないだフォルダの中のパスを渡されるとエラーになる（消す・書くとリンク先の元の dist が変わるため）。音声をつなぐ補助も、リンク先が元の dist の外にあれば、つながずにエラーにする。後始末は、リンクを外してから消す。
-- 流し方: 音声入りの dist は --workers=1 で流す（PREPARE_TIMEOUT の 180秒はこの前提）。Windows では、3つの spec を続けて流すと、全件の事前保存を行う試験が一時ポートの不足で落ちることがある（0d9bedb のあとに、21件のうち3件が落ちた。serve.py を keep-alive にしたので、接続は減る見込み。新旧の測りはまだ）。TIME_WAIT の接続が 300 を下回るまで待ってから1件ずつ流すと、その3件は通った。ただし (1)(2)(6) は、前に1回、原因の分からない失敗があった。その後、単独で12回、「全 9 モード」のあとに続けて10回の計22回流して再現しなかった。準備の待ちで失敗すると、準備の様子（Service Worker の状態・キャッシュの件数）が失敗の説明に出る。
+- 流し方: 音声入りの dist は --workers=1 で流す（PREPARE_TIMEOUT の 180秒はこの前提）。Windows では、3つの spec を続けて流すと、全件の事前保存を行う試験が一時ポートの不足で落ちることがある（0d9bedb のあとに、21件のうち3件が落ちた）。そのあと serve.py を keep-alive にした。新旧の測りは quality.md にある。TIME_WAIT の接続が 300 を下回るまで待ってから1件ずつ流すと、その3件は通った。ただし (1)(2)(6) は、前に1回、原因の分からない失敗があった。その後、単独で12回、「全 9 モード」のあとに続けて10回の計22回流して再現しなかった。準備の待ちで失敗すると、準備の様子（Service Worker の状態・キャッシュの件数）が失敗の説明に出る。
 - 音声入りの Firefox は、Service Worker の寿命で offline・packs が落ちる。アプリの問題だが、依頼者の判断（2026-11-28）で対応しない（handover.md B）。
 
 **更新の仕組みの単体・結合の試験**（docs/expansion/updater-design.md 11 章・16 章）:
@@ -104,9 +104,14 @@
 - 旗（`allowMultiWindow`）を立てる既存の E2E: `e2e/drawing.spec.ts` の2つのタブの試験、`e2e/offline.spec.ts` の2つのページを同時に開く試験。
 
 **2.1.0 の公開前の点検（3回目。updater-design.md 16.2・single-instance-design.md 8.6）で足した試験**。どれも、直しを1つずつ外すと落ちることを確かめてから戻した。
-- Python（`deploy/tests/`）: `test_serve.py`（同じ接続で続けて取れる・エラーとGET・HEAD 以外は `Connection: close` で閉じる・本文を持つ GET を次の要求として読まない・30秒の時間切れで記録が出ない・TCP_NODELAY・NUL などを含むパスは 404 で記録が出ない・予期しない例外は型名 1 行・全応答に `Cross-Origin-Resource-Policy`・自己検査の失敗の説明にパスが出ない・`--check-update` が Traceback で落ちない）、`test_fetch.py`（満杯のあと取得物が残らない・深い入れ子の版の情報・形の壊れた `Location`）、`test_service.py`（組み立ての途中の満杯でも取得物が空・満杯で捨てたあとの `needBytes` が全部を取り直す見積もりと同じ・深い入れ子の状態は `idle`）、`test_install.py`（壊れた deflate は `unsafe-zip`・失敗の説明のパスの置き換え・リンクの先に `chmod` しない）、`test_manifest.py`（深い入れ子は `bad-manifest`）、`test_mnwwindow.py`（`--browser`・時間切れの終了コード 1）。
+- Python（`deploy/tests/`）: `test_serve.py`（NUL などを含むパスは 404 で記録が出ない・予期しない例外は型名 1 行・全応答に `Cross-Origin-Resource-Policy`・自己検査の失敗の説明にパスが出ない・`--check-update` が Traceback で落ちない）、`test_fetch.py`（満杯のあと取得物が残らない・深い入れ子の版の情報・形の壊れた `Location`）、`test_service.py`（組み立ての途中の満杯でも取得物が空・満杯で捨てたあとの `needBytes` が全部を取り直す見積もりと同じ・深い入れ子の状態は `idle`）、`test_install.py`（壊れた deflate は `unsafe-zip`・失敗の説明のパスの置き換え・リンクの先に `chmod` しない）、`test_manifest.py`（深い入れ子は `bad-manifest`）、`test_mnwwindow.py`（`--browser`・時間切れの終了コード 1）。
 - シェル（bash が無ければ skip）: `test_manabi_sh.py`（使うブラウザの種類が `focus`・`wait` に渡る・`MANABI_BROWSER` を評価しない）、`test_install_sh.py`（偽の `sync`・`mv`・`rm` で入れ替えの前後の `sync` の順・`switch-broken` を先に戻す・戻せないとき止まる）。
 - リリースの道具（vitest）: `scripts/release-lib.test.ts`（使い捨ての git リポジトリで、配布に入れるファイルの選び方・元がクリーンでないと止まること・リンク・`dist` の除外・`sw.js` の一覧と `packs.json` が zip に入るファイルにそろっていること・一覧の contentId・版の形と数での比較・タグの読み取り・既にあるタグが HEAD を指しているか・作業ツリーが CRLF でも、追跡済みの配布ファイルが HEAD の blob と同じバイトで入ること。`package-release.ts` を使い捨てのリポジトリの中で本当に動かす通し 11 件）。
+
+**serve.py の keep-alive（next/keepalive）で足した Python の試験**。直しを外すと落ちることは、一部しか確かめていない（ファイルが伸びる・縮む、壊れた見出しの行の3件は、古い serve.py で落ちる）。
+- `test_serve.py`（KeepAliveTest）: 同じ接続で続けて取れる・静的な配信のエラーと、GET・HEAD 以外は `Connection: close` が1つだけ付いて閉じる・HTTP/1.0 に `Connection: keep-alive` を付けても閉じる・本文を持つ GET を次の要求として読まない・壊れた見出しの行があると閉じる・ファイルが伸びても `Content-Length` の長さまでしか送らない・縮んだら閉じる・時間切れ（試験では短くする）で記録が出ない・`Handler.timeout` が30秒・TCP_NODELAY。
+- `test_api.py`（KeepAliveTest）: 窓口の GET は毎回守りを確かめる・窓口のエラー（JSON）は接続を残す・本文を読み終えてから断る・`Expect: 100-continue` の応答に見出しが付かない。`test_integration.py`: 更新のあいだ持っていた接続が、再起動で閉じられる。
+- E2E（`e2e/serve.spec.ts`）は keep-alive を確かめていない。
 
 **使いやすさの直し（FX。2.1.0）で足した試験**（記録は docs/expansion/ab-evaluations.md・handover.md B4）。どれも、直しを外すと落ちることを確かめた（FX03・FX04・FX06 は配置の作業で直っていたので、外して落ちるかは試していない）。
 - E2E（chromium・firefox）:

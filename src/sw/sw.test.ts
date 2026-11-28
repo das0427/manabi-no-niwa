@@ -8,40 +8,6 @@ describe('Service Worker の precache', () => {
     vi.resetModules();
   });
 
-  it('install の取得は cache: no-store で呼ぶ（HTTP キャッシュに書かない）', async () => {
-    const listeners = new Map<string, Listener>();
-    const requests: Request[] = [];
-    const store = new Map<string, Response>();
-    const cacheObj = {
-      put: async (key: string, res: Response) => void store.set(key, res),
-    };
-    vi.stubGlobal('__MNW_VERSION__', 'v1');
-    vi.stubGlobal('__MNW_FILES__', ['index.html', 'assets/a.js']);
-    vi.stubGlobal('self', {
-      location: { origin: 'http://localhost' },
-      registration: { scope: 'http://localhost/' },
-      clients: { matchAll: async () => [] },
-      skipWaiting: async () => undefined,
-      addEventListener: (type: string, fn: Listener) => void listeners.set(type, fn),
-    });
-    vi.stubGlobal('caches', {
-      delete: async () => true,
-      open: async () => cacheObj,
-    });
-    vi.stubGlobal('fetch', async (req: Request) => {
-      requests.push(req);
-      return new Response('x', { status: 200 });
-    });
-
-    await import('./sw');
-    let pending: Promise<unknown> = Promise.resolve();
-    listeners.get('install')?.({ waitUntil: (p) => void (pending = p) });
-    await pending;
-
-    expect(requests.length).toBe(2);
-    expect(requests.every((q) => q.cache === 'no-store' || q.cache === 'reload')).toBe(true);
-  });
-
   it('install の取得: assets/ の下は reload、音声・index.html などは no-store', async () => {
     const listeners = new Map<string, Listener>();
     const requests: Request[] = [];
@@ -112,7 +78,10 @@ describe('Service Worker の fetch（照合）', () => {
       keys: async () => [],
       match: async (url: string, options: Record<string, unknown>) => {
         if (!/__mnw-meta\.json|packs\.json/.test(url)) matches.push({ url, options });
-        const body = options.cacheName === 'mnw-v1' ? cached[url] : undefined;
+        // 実際の Cache API と同じく、#fragment は照合に使わず、ignoreSearch のときだけクエリを無視する
+        let key = url.split('#')[0] ?? url;
+        if (options.ignoreSearch) key = key.split('?')[0] ?? key;
+        const body = options.cacheName === 'mnw-v1' ? cached[key] : undefined;
         return body === undefined ? undefined : new Response(body);
       },
     });
@@ -142,15 +111,25 @@ describe('Service Worker の fetch（照合）', () => {
     expect(t.matches.find((m) => m.options.cacheName === 'mnw-v1')?.options.ignoreSearch).toBe(
       true,
     );
-    // 「?」だけの URL は search が空: 付けない
-    t.matches.length = 0;
-    await t.send('http://localhost/a.js?');
+  });
+
+  it('「?」だけの URL は ignoreSearch を付けて照合し、キャッシュの中身が返る', async () => {
+    const t = await setup({ 'http://localhost/a.js': 'A' });
+    expect(await t.send('http://localhost/a.js?')).toBe('A');
+    expect(t.matches.find((m) => m.options.cacheName === 'mnw-v1')?.options.ignoreSearch).toBe(
+      true,
+    );
+  });
+
+  it('#fragment の中の「?」には ignoreSearch を付けず、キャッシュの中身が返る', async () => {
+    const t = await setup({ 'http://localhost/a.js': 'A' });
+    expect(await t.send('http://localhost/a.js#/x?y=1')).toBe('A');
     expect(
       t.matches.find((m) => m.options.cacheName === 'mnw-v1')?.options.ignoreSearch,
     ).toBeUndefined();
   });
 
-  it('今の版に index.html が無いナビゲーションは、lookup(url) を経て fetch に進む', async () => {
+  it('どのキャッシュにも index.html が無いナビゲーションは、lookup(url) を経て fetch に進む', async () => {
     const t = await setup({});
     expect(await t.send('http://localhost/learn/home', 'navigate')).toBe('network');
     expect([...new Set(t.matches.map((m) => m.url))]).toEqual([

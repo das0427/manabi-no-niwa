@@ -266,10 +266,11 @@ type MatchOptions = typeof MATCH_OPTIONS | typeof MATCH_OPTIONS_NO_SEARCH;
  * 照合の設定。クエリ文字列（?…）が無い URL は ignoreSearch を付けない
  * （付けると、準備済みのキャッシュで測って 1 回 20ms 前後かかり、付けないと 0.2ms 未満）。
  * 見つからないときに ignoreSearch 付きで照合し直すことはしない。
- * 判定は URL を解釈した search で行う（「?」だけの URL や、#fragment 内の「?」を取り違えない）。
+ * 判定は #fragment を除いた URL に「?」があるかで行う。#fragment 内の「?」では付けず、
+ * 「?」だけの URL（a.js?）には付ける（Cache API は空のクエリを「無し」と同じには見ず、付けないと a.js に当たらない）。
  */
-function matchOptions(search: string): MatchOptions {
-  return search !== '' ? MATCH_OPTIONS : MATCH_OPTIONS_NO_SEARCH;
+function matchOptions(url: string): MatchOptions {
+  return (url.split('#')[0] ?? url).includes('?') ? MATCH_OPTIONS : MATCH_OPTIONS_NO_SEARCH;
 }
 
 /** コアの packs.json から「パス → そのファイルを含むパックのキャッシュ名（コアに合う版）」を作る */
@@ -333,7 +334,7 @@ async function lookupPack(url: string, options: MatchOptions): Promise<Response 
 async function lookup(url: string): Promise<Response | undefined> {
   try {
     // caches.match + cacheName は、消えたキャッシュを空で作り直さない
-    const options = matchOptions(new URL(url).search);
+    const options = matchOptions(url);
     const current = await caches.match(url, { ...options, cacheName: CACHE_NAME });
     if (current) return current;
     const previous = await getPreviousName();
@@ -389,7 +390,7 @@ function isAppRoute(url: URL): boolean {
 
 async function respond(request: Request, url: URL): Promise<Response> {
   // 画面への移動は、根の URL などがキャッシュに無く、コア・直前の版・パックを全部探して外れるため、先に index.html を探す。
-  // 今の版に index.html が無いときは、下の lookup(url) を経て fetch に進む
+  // どのキャッシュにも index.html が無いときは、下の lookup(url) を経て fetch に進む
   const isNavigation = request.mode === 'navigate' && isAppRoute(url);
   if (isNavigation) {
     const index = await lookup(scopeUrl('index.html'));

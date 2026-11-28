@@ -20,6 +20,7 @@ import {
   precacheWait,
   removeLinkedSync,
 } from './helpers/dist';
+import { withPrecacheDiagnosis } from './helpers/precache-diagnose';
 import { getFreePort, startServe } from './helpers/serve';
 import type { ServeHandle } from './helpers/serve';
 
@@ -166,18 +167,20 @@ const isControlled = (page: Page): Promise<boolean> =>
 /** 初回: SW の install（コアの準備）を待ち、再読み込みで制御下に入れる */
 async function openPrepared(page: Page, url: string, fileCount: number): Promise<void> {
   await page.goto(url);
-  await expect
-    .poll(
-      () =>
-        page
-          .evaluate(async () => {
-            const reg = await navigator.serviceWorker.getRegistration();
-            return reg?.active?.state === 'activated';
-          })
-          .catch(() => false),
-      { timeout: precacheWait(fileCount, 60_000) },
-    )
-    .toBe(true);
+  await withPrecacheDiagnosis(page, () =>
+    expect
+      .poll(
+        () =>
+          page
+            .evaluate(async () => {
+              const reg = await navigator.serviceWorker.getRegistration();
+              return reg?.active?.state === 'activated';
+            })
+            .catch(() => false),
+        { timeout: precacheWait(fileCount, 60_000) },
+      )
+      .toBe(true),
+  );
   await page.reload();
   await expect.poll(() => isControlled(page)).toBe(true);
   await waitApi(page);

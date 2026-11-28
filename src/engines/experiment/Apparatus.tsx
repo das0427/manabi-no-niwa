@@ -5,7 +5,7 @@
 import { useRef, type CSSProperties } from 'react';
 import { floorStyle, useSvgTextFloor } from '../figure/svgText';
 import type { ExpResult, ExpSetup, Cond } from './model';
-import { circuitCurrent } from './model';
+import { circuitCurrent, motorSpin } from './model';
 
 /**
  * 装置の SVG の高さは 19u。viewBox の高さ vh から「1u が viewBox で何単位か」(= vh / 19) を
@@ -68,7 +68,7 @@ function Pendulum({
       <line x1={0} y1={0} x2={sx} y2={sy} className="exp-guide" />
       <path d={`M${-sx} ${sy} A ${L} ${L} 0 0 0 ${sx} ${sy}`} className="exp-guide" />
       <g
-        key={run}
+        key={`${run}:${amp}:${swing}`}
         className={swing ? 'exp-swing' : ''}
         style={
           swing
@@ -272,9 +272,9 @@ function Circuit({
           <line x1={0} y1={-40} x2={0} y2={-52} className="exp-wire" />
           <g transform="translate(0 -56)">
             <g
-              key={run}
+              key={`${run}:${cur}:${rev}`}
               className={cur ? `exp-spin${rev ? ' is-rev' : ''}` : ''}
-              style={cur ? { animationDuration: cur >= 2 ? '0.5s' : '1.2s' } : undefined}
+              style={cur ? motorSpin(cur) : undefined}
             >
               {[0, 120, 240].map((d) => (
                 <ellipse

@@ -9,7 +9,9 @@
  * 方針（docs/architecture.md 7章）:
  *  - install: 版ごとのキャッシュ `mnw-<版ID>` に全件を取得。1 件でも失敗したら install 失敗（半端な版を使わない）
  *  - activate: 現在と「直前の版」以外の `mnw-*` を削除。clients.claim() は使わない
- *  - fetch: 同一オリジンの GET のみ。現在の版 → 直前の版 → ネットワーク。ナビゲーションは index.html
+ *  - fetch: 同一オリジンの GET のみ。現在の版 → 直前の版 → ネットワーク。画面へのナビゲーションは、その URL を探す前に
+ *    index.html を探し、あればそれを返す（照合は、URL にクエリ文字列（?…）があるときだけ ignoreSearch を付ける。
+ *    外れても付け直して探さない。ignoreSearch を付けると 1 回 20ms 前後かかる。準備済みのキャッシュで測った値）
  *  - message: SKIP_WAITING / GET_VERSION
  *
  * 教材パック（docs/expansion/architecture.md 6.3、R#4 R#26）:
@@ -108,13 +110,25 @@ async function broadcast(message: PrecacheProgressMessage): Promise<void> {
   }
 }
 
+/**
+ * 取得のときの HTTP キャッシュの扱い（src/core/offline/packs.ts の fetchCacheMode と同じ規則。
+ * この SW は import を持たない 1 ファイルのため、同じ規則を 2 か所に書いて試験で両方を確かめる）。
+ *  - assets/ の下: 'reload'。serve.py は /assets/ を immutable・1 年で返し、assets/packs/ や
+ *    assets/pack-runtime.js は版が変わっても名前が同じ。'no-store' だと HTTP キャッシュの古い
+ *    ものが残るので、取得は最新を取り、HTTP キャッシュも書き直す。
+ *  - それ以外（音声・フォント・アイコン・index.html など）: 'no-store'。HTTP キャッシュに書かない
+ *    （Cache Storage にだけ置く）。
+ */
+function fetchCacheMode(path: string): 'reload' | 'no-store' {
+  return path.startsWith('assets/') ? 'reload' : 'no-store';
+}
+
 async function fetchToCache(cache: Cache, path: string): Promise<void> {
   const url = scopeUrl(path);
   let lastError: unknown = null;
   for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt++) {
     try {
-      // HTTP キャッシュに古いものが残っていても使わない
-      const response = await fetch(new Request(url, { cache: 'reload' }));
+      const response = await fetch(new Request(url, { cache: fetchCacheMode(path) }));
       if (!response.ok) throw new Error(`HTTP ${response.status}: ${path}`);
       await cache.put(url, response);
       return;
@@ -245,6 +259,19 @@ async function cleanupCaches(): Promise<void> {
 }
 
 const MATCH_OPTIONS = { ignoreSearch: true, ignoreVary: true } as const;
+const MATCH_OPTIONS_NO_SEARCH = { ignoreVary: true } as const;
+type MatchOptions = typeof MATCH_OPTIONS | typeof MATCH_OPTIONS_NO_SEARCH;
+
+/**
+ * 照合の設定。クエリ文字列（?…）が無い URL は ignoreSearch を付けない
+ * （付けると、準備済みのキャッシュで測って 1 回 20ms 前後かかり、付けないと 0.2ms 未満）。
+ * 見つからないときに ignoreSearch 付きで照合し直すことはしない。
+ * 判定は #fragment を除いた URL に「?」があるかで行う。#fragment 内の「?」では付けず、
+ * 「?」だけの URL（a.js?）には付ける（Cache API は空のクエリを「無し」と同じには見ず、付けないと a.js に当たらない）。
+ */
+function matchOptions(url: string): MatchOptions {
+  return (url.split('#')[0] ?? url).includes('?') ? MATCH_OPTIONS : MATCH_OPTIONS_NO_SEARCH;
+}
 
 /** コアの packs.json から「パス → そのファイルを含むパックのキャッシュ名（コアに合う版）」を作る */
 let packOwnersPromise: Promise<Map<string, string[]>> | null = null;
@@ -285,20 +312,20 @@ function relativePath(url: string): string | null {
   }
 }
 
-async function lookupPack(url: string): Promise<Response | undefined> {
+async function lookupPack(url: string, options: MatchOptions): Promise<Response | undefined> {
   const tried = new Set<string>();
   const rel = relativePath(url);
   if (rel !== null) {
     for (const cacheName of (await getPackOwners()).get(rel) ?? []) {
       tried.add(cacheName);
-      const hit = await caches.match(url, { ...MATCH_OPTIONS, cacheName });
+      const hit = await caches.match(url, { ...options, cacheName });
       if (hit) return hit;
     }
   }
   // 他の版のパック（旧タブが自分の版のパックを読む場合）
   for (const cacheName of await caches.keys()) {
     if (!cacheName.startsWith(PACK_CACHE_PREFIX) || tried.has(cacheName)) continue;
-    const hit = await caches.match(url, { ...MATCH_OPTIONS, cacheName });
+    const hit = await caches.match(url, { ...options, cacheName });
     if (hit) return hit;
   }
   return undefined;
@@ -307,14 +334,15 @@ async function lookupPack(url: string): Promise<Response | undefined> {
 async function lookup(url: string): Promise<Response | undefined> {
   try {
     // caches.match + cacheName は、消えたキャッシュを空で作り直さない
-    const current = await caches.match(url, { ...MATCH_OPTIONS, cacheName: CACHE_NAME });
+    const options = matchOptions(url);
+    const current = await caches.match(url, { ...options, cacheName: CACHE_NAME });
     if (current) return current;
     const previous = await getPreviousName();
     if (previous) {
-      const hit = await caches.match(url, { ...MATCH_OPTIONS, cacheName: previous });
+      const hit = await caches.match(url, { ...options, cacheName: previous });
       if (hit) return hit;
     }
-    return await lookupPack(url);
+    return await lookupPack(url, options);
   } catch {
     // キャッシュが読めないときはネットワークへ
   }
@@ -348,7 +376,10 @@ async function applyRange(request: Request, response: Response): Promise<Respons
   return new Response(body.slice(start, end + 1), { status: 206, headers });
 }
 
-/** index.html を返してよいナビゲーションか（ファイルを直接開く操作や /__manabi/ は除く） */
+/**
+ * index.html を返してよいナビゲーションか（ファイルを直接開く操作や /__manabi/ は除く）。
+ * 前提: 拡張子の無い実ファイルは置かない（置くと、画面の経路とみなして index.html を返す）。
+ */
 function isAppRoute(url: URL): boolean {
   const scopePath = new URL(sw.registration.scope).pathname;
   const rel = url.pathname.startsWith(scopePath)
@@ -358,12 +389,15 @@ function isAppRoute(url: URL): boolean {
 }
 
 async function respond(request: Request, url: URL): Promise<Response> {
-  const cached = await lookup(url.href);
-  if (cached) return applyRange(request, cached);
-  if (request.mode === 'navigate' && isAppRoute(url)) {
+  // 画面への移動は、根の URL などがキャッシュに無く、コア・直前の版・パックを全部探して外れるため、先に index.html を探す。
+  // どのキャッシュにも index.html が無いときは、下の lookup(url) を経て fetch に進む
+  const isNavigation = request.mode === 'navigate' && isAppRoute(url);
+  if (isNavigation) {
     const index = await lookup(scopeUrl('index.html'));
     if (index) return index;
   }
+  const cached = await lookup(url.href);
+  if (cached) return applyRange(request, cached);
   return fetch(request);
 }
 

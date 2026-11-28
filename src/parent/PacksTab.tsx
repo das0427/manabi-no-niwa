@@ -3,7 +3,14 @@
  * 削除は教材（キャッシュ）だけで、学習の記録は消さない。取得は画面を離れても続く。
  */
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { getPackError, getPackProgress, getPacksSeq, subscribePacks } from '../core/offline/packs';
+import {
+  getPackError,
+  getPackProgress,
+  getPacksSeq,
+  isPackFinished,
+  getPacksStatusSeq,
+  subscribePacks,
+} from '../core/offline/packs';
 import type { PackDownloadFailure } from '../core/offline/packs';
 import {
   deletePack,
@@ -76,8 +83,14 @@ const FAILURE_TEXT: Record<PackDownloadFailure, string> = {
   error: '取得に失敗しました。もう一度お試しください。',
 };
 
+/** 画面を描き直す番号（進み具合のたびに増える） */
 function usePacksSeq(): number {
   return useSyncExternalStore(subscribePacks, getPacksSeq, getPacksSeq);
+}
+
+/** 状態の読み直しの番号（始まり・終わり・失敗・削除・整理のときだけ増える） */
+function usePacksStatusSeq(): number {
+  return useSyncExternalStore(subscribePacks, getPacksStatusSeq, getPacksStatusSeq);
 }
 
 function stateText(s: PackStatus): string {
@@ -98,29 +111,22 @@ function stateText(s: PackStatus): string {
 }
 
 export function PacksTab() {
-  const seq = usePacksSeq();
+  usePacksSeq();
+  const statusSeq = usePacksStatusSeq();
   const [statuses, setStatuses] = useState<PackStatus[] | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<PackStatus | null>(null);
   const [msg, setMsg] = useState('');
 
-  // 状態の読み直し（取得の進み具合のたびに読まないよう、少し待ってまとめる）
+  // 状態の読み直し（取得の進み具合では読まない。始まり・終わり・失敗・削除・整理のときだけ読む）
   useEffect(() => {
     let alive = true;
-    const timer = setTimeout(
-      () => {
-        void listPackStatus().then((s) => {
-          if (alive) setStatuses(s);
-        });
-      },
-      statuses === null ? 0 : 200,
-    );
+    void listPackStatus().then((s) => {
+      if (alive) setStatuses(s);
+    });
     return () => {
       alive = false;
-      clearTimeout(timer);
     };
-    // statuses は初回の判定だけに使う
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seq]);
+  }, [statusSeq]);
 
   const startDownload = (s: PackStatus): void => {
     setMsg('');
@@ -285,14 +291,23 @@ function PackRow({
   const progress = getPackProgress(s.packId);
   const error = getPackError(s.packId);
   const label = packLabel(s.packId);
+  // 取得を終えて、状態の読み直しがまだのあいだは、取得済みとして扱う（古い状態のボタンを出さない）
+  const justFinished = !progress && isPackFinished(s.packId) && s.state !== 'ready';
+  const view: PackStatus = justFinished ? { ...s, state: 'ready', downloaded: null } : s;
+  const state = view.state;
   return (
-    <tr data-testid={`pack-row-${s.packId}`} data-state={progress ? 'downloading' : s.state}>
+    <tr data-testid={`pack-row-${s.packId}`} data-state={progress ? 'downloading' : state}>
       <td>{label}</td>
       <td>{s.bytes > 0 ? formatBytes(s.bytes) : '—'}</td>
       <td>
         {progress ? (
           <span data-testid={`pack-progress-${s.packId}`}>
-            取得中 {Math.round((progress.doneBytes / Math.max(1, progress.totalBytes)) * 100)}%
+            取得中{' '}
+            {Math.min(
+              99,
+              Math.floor((progress.doneBytes / Math.max(1, progress.totalBytes)) * 100),
+            )}
+            %
             <progress
               value={progress.doneBytes}
               max={Math.max(1, progress.totalBytes)}
@@ -300,7 +315,7 @@ function PackRow({
             />
           </span>
         ) : (
-          <span data-testid={`pack-state-${s.packId}`}>{stateText(s)}</span>
+          <span data-testid={`pack-state-${s.packId}`}>{stateText(view)}</span>
         )}
         {error && !progress ? (
           <span className="p-error" role="alert" data-testid={`pack-error-${s.packId}`}>
@@ -311,17 +326,17 @@ function PackRow({
       </td>
       <td>
         <div className="p-row">
-          {s.state === 'not-downloaded' || s.state === 'outdated' ? (
+          {state === 'not-downloaded' || state === 'outdated' ? (
             <button
               type="button"
               disabled={progress !== null}
               onClick={onDownload}
               data-testid={`pack-download-${s.packId}`}
             >
-              {s.state === 'outdated' ? '取得し直す' : '取得する'}
+              {state === 'outdated' ? '取得し直す' : '取得する'}
             </button>
           ) : null}
-          {s.state === 'ready' || s.state === 'outdated' ? (
+          {state === 'ready' || state === 'outdated' ? (
             <button
               type="button"
               className="p-danger"

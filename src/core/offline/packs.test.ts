@@ -8,12 +8,18 @@ import {
   deletePackFiles,
   downloadPackFiles,
   downloadPackList,
+  fetchCacheMode,
   getPackError,
+  getPackProgress,
+  getPacksStatusSeq,
+  isPackFinished,
   packCacheName,
+  PROGRESS_INTERVAL_MS,
   packFileUrl,
   parsePackCacheName,
   readAllPackMeta,
   reconcilePacks,
+  subscribePacks,
   PackDownloadError,
   type PackIndex,
   type PackProgress,
@@ -65,6 +71,8 @@ let fakeCaches: ReturnType<typeof createCaches>;
 /** 配信元のファイル（パス → 内容）。null は 404 */
 let server: Map<string, string | null>;
 let online = true;
+/** 応答を止めておくファイル（パス → 止めている間の Promise） */
+const gates = new Map<string, Promise<void>>();
 const requests: { url: string; header: string | null; cache: string }[] = [];
 
 function serve(index: PackIndex, files: Record<string, string | null>): void {
@@ -82,11 +90,12 @@ function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
   if (!online) return Promise.reject(new TypeError('Failed to fetch'));
   const path = new URL(req.url).pathname.replace(/^\//, '');
   const body = server.get(path);
-  if (body === undefined || body === null)
-    return Promise.resolve(new Response('not found', { status: 404 }));
-  return Promise.resolve(
-    new Response(body, { status: 200, headers: { 'Content-Type': 'text/plain' } }),
-  );
+  const respond = (): Response =>
+    body === undefined || body === null
+      ? new Response('not found', { status: 404 })
+      : new Response(body, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  const gate = gates.get(path);
+  return gate ? gate.then(respond) : Promise.resolve(respond());
 }
 
 async function cachedText(name: string, path: string): Promise<string | null> {
@@ -102,6 +111,7 @@ beforeEach(async () => {
   __testing.reset();
   fakeCaches = createCaches();
   online = true;
+  gates.clear();
   requests.length = 0;
   vi.stubGlobal('caches', fakeCaches.api);
   vi.stubGlobal('fetch', fakeFetch);
@@ -114,6 +124,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -161,7 +172,163 @@ describe('取得・状態・削除', () => {
     expect((await computePackStatuses([]))[0]?.state).toBe('ready');
     expect(seen.at(-1)).toMatchObject({ doneFiles: 2, totalFiles: 2, doneBytes: 2, totalBytes: 2 });
     const fileReqs = requests.filter((q) => !q.url.endsWith('packs.json'));
-    expect(fileReqs.every((q) => q.header === '1' && q.cache === 'reload')).toBe(true);
+    expect(fileReqs.every((q) => q.header === '1' && q.cache === 'no-store')).toBe(true);
+  });
+
+  it('取得の cache: assets/ の下は reload、それ以外は no-store', async () => {
+    expect(fetchCacheMode('assets/packs/g1.js')).toBe('reload');
+    expect(fetchCacheMode('assets/pack-runtime.js')).toBe('reload');
+    expect(fetchCacheMode('audio/a.mp3')).toBe('no-store');
+    expect(fetchCacheMode('a')).toBe('no-store');
+    serve(
+      { 'g1-math': { files: ['assets/packs/x.js', 'audio/y.mp3'], bytes: 2, hash: 'h' } },
+      { 'assets/packs/x.js': 'X', 'audio/y.mp3': 'Y' },
+    );
+    await downloadPackFiles('g1-math', () => undefined).catch(() => undefined);
+    const byPath = Object.fromEntries(requests.map((q) => [new URL(q.url).pathname, q.cache]));
+    expect(byPath['/assets/packs/x.js']).toBe('reload');
+    expect(byPath['/audio/y.mp3']).toBe('no-store');
+  });
+
+  describe('進み具合の知らせをまとめる', () => {
+    const MANY = Array.from({ length: 40 }, (_, i) => `f${i}`);
+    async function serveMany(corrupt?: string, names: readonly string[] = MANY): Promise<void> {
+      const files: Record<string, string | null> = {};
+      for (const f of names) files[f] = 'x';
+      const sha = async (s: string) =>
+        [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+      const real = (await computePackHash(
+        await Promise.all(names.map(async (path) => ({ path, hash: await sha('x') }))),
+      ))!;
+      if (corrupt) files[corrupt] = null;
+      serve({ 'g1-math': { files: [...names], bytes: names.length, hash: real } }, files);
+    }
+
+    /** 条件がそろうまで、タイマーを進めずに待つ（setImmediate は偽物にしない） */
+    async function until(cond: () => boolean): Promise<void> {
+      for (let i = 0; i < 5000 && !cond(); i++) await new Promise((res) => setImmediate(res));
+      expect(cond()).toBe(true);
+    }
+
+    /** 4 ファイル（同時に取る数）の取得を始め、全部の応答を止めておく。release(i) で i 番目を通す */
+    async function startGated(t: { v: number }) {
+      const names = ['f0', 'f1', 'f2', 'f3'];
+      await serveMany(undefined, names);
+      const releases = new Map<string, () => void>();
+      for (const n of names)
+        gates.set(
+          n,
+          new Promise<void>((res) => {
+            releases.set(n, res);
+          }),
+        );
+      __testing.setNow(() => t.v);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const seen: PackProgress[] = [];
+      const done = downloadPackFiles('g1-math', (p) => seen.push({ ...p }));
+      await until(() => requests.filter((q) => !q.url.endsWith('packs.json')).length === 4);
+      return {
+        seen,
+        done,
+        release: (n: string) => releases.get(n)!(),
+        releaseAll: () => releases.forEach((f) => f()),
+      };
+    }
+
+    it('短い間に多くのファイルを取っても、知らせはまとめられる。最後は全件', async () => {
+      await serveMany();
+      __testing.setNow(() => 1000); // 時刻は進まない（全部 150ms 以内）
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); // 実時間の timer で知らせが増えない
+      const seen: PackProgress[] = [];
+      let emits = 0;
+      const unsub = subscribePacks(() => emits++);
+      await downloadPackFiles('g1-math', (p) => seen.push(p));
+      unsub();
+      // 始まり（0件）と終わり（全件）だけ。40 回は知らせない
+      expect(seen.map((p) => p.doneFiles)).toEqual([0, 40]);
+      expect(emits).toBeLessThan(MANY.length);
+      expect(seen.at(-1)).toMatchObject({ doneFiles: 40, totalFiles: 40, doneBytes: 40 });
+    });
+
+    it('150ms たつごとには知らせる', async () => {
+      await serveMany();
+      let t = 0;
+      __testing.setNow(() => (t += 100)); // 呼ぶたびに 100ms 進む
+      const seen: PackProgress[] = [];
+      await downloadPackFiles('g1-math', (p) => seen.push(p));
+      expect(seen.length).toBeGreaterThan(2);
+      expect(seen.length).toBeLessThan(MANY.length);
+      expect(seen.at(-1)?.doneFiles).toBe(40);
+    });
+
+    it('失敗したときは、ほかのファイルを待たずに失敗の直後に知らせる', async () => {
+      const names = ['f0', 'f1', 'f2', 'f3'];
+      await serveMany('f0', names); // f0 が 404。f1〜f3 の応答は止めておく
+      const releases: (() => void)[] = [];
+      for (const n of names.slice(1)) gates.set(n, new Promise<void>((res) => releases.push(res)));
+      __testing.setNow(() => 1000); // 時刻は進まない（間引きでは知らせない）
+      const seen: PackProgress[] = [];
+      const done = downloadPackFiles('g1-math', (p) => seen.push({ ...p }));
+      const settled = expect(done).rejects.toMatchObject({ reason: 'not-found' });
+      await until(() => seen.length >= 2); // ほかの worker はまだ終わっていない
+      expect(seen).toHaveLength(2);
+      expect(seen[1]).toMatchObject({ doneFiles: 0, totalFiles: 4 });
+      releases.forEach((f) => f());
+      await settled;
+    });
+
+    /** 取得を始めて elapsed ms 後に最初のファイルが終わったとき、知らせが何回になるか */
+    async function notifiedAfter(elapsed: number): Promise<number> {
+      const t = { v: 1000 };
+      const g = await startGated(t);
+      t.v += elapsed;
+      g.release('f0');
+      await until(() => getPackProgress('g1-math')?.doneFiles === 1);
+      const count = g.seen.length;
+      g.releaseAll();
+      await g.done;
+      return count;
+    }
+
+    it('間隔は PROGRESS_INTERVAL_MS: 149ms では知らせない', async () => {
+      expect(PROGRESS_INTERVAL_MS).toBe(150);
+      expect(await notifiedAfter(PROGRESS_INTERVAL_MS - 1)).toBe(1); // 始まりだけ
+    });
+
+    it('間隔は PROGRESS_INTERVAL_MS: 150ms で知らせる', async () => {
+      expect(await notifiedAfter(PROGRESS_INTERVAL_MS)).toBe(2); // 始まりと 1 件目
+    });
+
+    it('まとめているあいだに残りがあれば、150ms 後に知らせる。終わると timer は残らない', async () => {
+      const t = { v: 1000 };
+      const g = await startGated(t);
+      t.v += PROGRESS_INTERVAL_MS - 1; // 間引かれる
+      g.release('f0');
+      await until(() => getPackProgress('g1-math')?.doneFiles === 1);
+      expect(g.seen).toHaveLength(1);
+      vi.advanceTimersByTime(PROGRESS_INTERVAL_MS - 1);
+      expect(g.seen).toHaveLength(1);
+      vi.advanceTimersByTime(1); // 最初に間引いてから 150ms
+      expect(g.seen).toHaveLength(2);
+      expect(g.seen[1]).toMatchObject({ doneFiles: 1 });
+      g.releaseAll();
+      await g.done;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  it('状態の読み直しの番号: 進み具合では増えず、始まり・終わりで増える。終わったパックは覚える', async () => {
+    const atProgress: number[] = [];
+    const first = getPacksStatusSeq();
+    await downloadPackFiles('g1-math', () => atProgress.push(getPacksStatusSeq()));
+    expect(new Set(atProgress).size).toBe(1); // 進み具合の知らせのあいだは変わらない
+    expect(atProgress[0]).toBeGreaterThan(first); // 始まりで増えている
+    expect(getPacksStatusSeq()).toBeGreaterThan(atProgress[0]!); // 終わりで増える
+    expect(isPackFinished('g1-math')).toBe(true);
+    await deletePackFiles('g1-math');
+    expect(isPackFinished('g1-math')).toBe(false);
   });
 
   it('取得済みなら取り直さない', async () => {
@@ -170,6 +337,26 @@ describe('取得・状態・削除', () => {
     await downloadPackFiles('g1-math');
     expect(requests.filter((q) => !q.url.endsWith('packs.json'))).toEqual([]);
   });
+
+  it.each([
+    ['QuotaExceededError', 'quota'],
+    ['UnknownError', 'error'],
+  ] as const)(
+    '取得の記録を書けない（%s）ときは %s で失敗し、照合を済ませたキャッシュは残す',
+    async (name, reason) => {
+      const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(() => {
+        throw new DOMException('書けない', name);
+      });
+      try {
+        await expect(downloadPackFiles('g1-math')).rejects.toMatchObject({ reason });
+      } finally {
+        put.mockRestore();
+      }
+      expect(getPackError('g1-math')).toBe(reason);
+      expect(isPackFinished('g1-math')).toBe(false);
+      expect([...fakeCaches.store.keys()]).toEqual([packCacheName('g1-math', HASH_AB)]);
+    },
+  );
 
   it('内容が packs.json の hash と合わなければ mismatch で失敗し、作りかけを残さない', async () => {
     serve(INDEX_V1, { a: 'A', b: 'X' });

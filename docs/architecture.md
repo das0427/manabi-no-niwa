@@ -238,6 +238,7 @@ interface VocabItem {
 - 合成文: 「りんごを 3こ ください」は `['shop.order.item.apple', 'count.ko.3', 'shop.please']` のように部品をつなぐ。
 - 生成: `npm run voice:script` が台本を `voice/script.json` に出力 → `npm run voice:build` が Open JTalk で `public/audio/<key>.mp3` と `manifest.json` を差分生成（docs/assets-pipeline.md）。
 - 実行時: `AudioEngine.play(keys)` は、再生中の列を止めてから新しい列を順に再生する。返り値の Promise は「最後まで再生」か「止められた」で解決する。
+- 持つ量: デコード済みの音声は、バイト数（1 チャンネルのサンプル数 × チャンネル数 × 4）の合計が 32 MiB を超えたら、最後に使ったのが古いものから外す（LRU）。最後に `play` した列の声は外さない。外れた声は次に鳴らすとき取り直す。取り直しは、Service Worker に制御されている画面ではキャッシュから済む。制御されていない画面（初めて開いた画面や、強制再読み込みのあとなど）では配信へ取りに行き、配信に届かないときは代わりの読み上げになる。取得やデコードに失敗したことも 30 秒で忘れ、あとで届いた教材パックの声が鳴るようにする。
 - 停止: ルート変更、`visibilitychange`（hidden）、`pagehide` で `stopAll()`。
 - 欠損時: mp3 が取得できないキーは、`speechSynthesis`（端末の中で読む日本語の声＝`localService` が true のものがあるとき。ネットワークの声は読む文を外へ送るので使わない。DESINGN.md 9章）で読み上げ。それもなければ無音で進み、`audioHealth` を `degraded` にして保護者画面に表示。
 
@@ -364,7 +365,7 @@ src/modes/<mode>/
 ### 7.1 方式
 - ビルド時に Vite プラグイン（`scripts/vite-plugin-precache.ts`）が、`dist/` の全ファイル（index.html, JS, CSS, フォント, 音声, アイコン, manifest）の一覧とハッシュから **版ID**（内容ハッシュ）を作り、`dist/sw.js` に埋め込む。
 - `sw.js` の install: キャッシュ `mnw-<版ID>` に一覧を全件取得。進行状況を `postMessage` で画面に送る（OF-02）。1件でも失敗したら install 失敗（中途半端な版を使わない）。
-- fetch: 同一オリジンの GET は、まず現在の版のキャッシュから返す（キャッシュ優先）。ナビゲーションは `index.html` を返す。キャッシュにないものはネットワーク。
+- fetch: 同一オリジンの GET は、まず現在の版のキャッシュから返す（キャッシュ優先）。画面へのナビゲーションは、その URL を探す前にキャッシュの `index.html` を探し、あればそれを返す。キャッシュにないものはネットワーク。照合は、URL にクエリ文字列（`?…`）があるときだけ `ignoreSearch` を付ける（付けると、準備済みのキャッシュで測って 1 回 20ms 前後かかるため）。
 - activate: 現在と**直前の版**以外のキャッシュ `mnw-*` を削除。fetch は現在の版のキャッシュになければ直前の版のキャッシュも探す（別のタブで旧版の画面が開いたまま新版に切り替わっても、旧画面が遅延読み込みする部品が見つかるように）。`clients.claim()` は使わない。
 - 部品の遅延読み込みに失敗した場合は、子供画面に「おうち」だけの画面を出し、保護者向けに「再読み込みしてください」を表示。
 

@@ -12,7 +12,7 @@
  *
  * 記録（学習の記録）は消さない。packsMeta は「教材の取得記録」で、バックアップや「すべて消す」の対象外。
  */
-import { runTx, r, STORE } from '../storage/db';
+import { runTx, r, STORE, StorageUnavailableError } from '../storage/db';
 
 export const PACK_CACHE_PREFIX = 'mnw-pack/';
 export const PACKS_INDEX_PATH = 'packs.json';
@@ -113,9 +113,14 @@ export function packFileUrl(path: string): string {
 
 const listeners = new Set<() => void>();
 let seq = 0;
+let statusSeq = 0;
+/** この画面の寿命の間に取得を終えたパック。状態（computePackStatuses）の読み直しが済む前も、取得済みの分として数える */
+const finished = new Set<string>();
 
-function emit(): void {
+/** 進み具合だけが変わったときは statusChanged を false にする（状態の読み直しを促さない） */
+function emit(statusChanged = true): void {
   seq++;
+  if (statusChanged) statusSeq++;
   for (const cb of [...listeners]) {
     try {
       cb();
@@ -136,6 +141,19 @@ export function subscribePacks(cb: () => void): () => void {
 /** 変化のたびに増える番号（useSyncExternalStore 用） */
 export function getPacksSeq(): number {
   return seq;
+}
+
+/**
+ * パックの状態が変わりうるときだけ増える番号。取得の始まり・終わり・失敗、削除、整理で増え、
+ * 取得中の進み具合では増えない。状態の読み直し（computePackStatuses）はこの番号で行う。
+ */
+export function getPacksStatusSeq(): number {
+  return statusSeq;
+}
+
+/** 取得を終えたが、状態をまだ読み直していないかもしれないパックか */
+export function isPackFinished(packId: string): boolean {
+  return finished.has(packId);
 }
 
 // ---------------------------------------------------------------- packs.json
@@ -197,15 +215,24 @@ export async function readAllPackMeta(): Promise<Map<string, PackMetaRecord> | n
   }
 }
 
-async function writePackMeta(meta: PackMetaRecord): Promise<boolean> {
+/**
+ * 取得記録を書く。書けたら null、書けなかったら失敗の種類（容量不足は 'quota'）。
+ * 保存そのものが使えないとき（StorageUnavailableError）は、キャッシュの名前を正とする決まりなので null
+ */
+async function writePackMetaResult(meta: PackMetaRecord): Promise<PackDownloadFailure | null> {
   try {
     await runTx([STORE.packsMeta], 'readwrite', (tx) => {
       tx.objectStore(STORE.packsMeta).put(meta);
     });
-    return true;
-  } catch {
-    return false;
+    return null;
+  } catch (e) {
+    if (e instanceof StorageUnavailableError) return null;
+    return (e as { name?: unknown } | null)?.name === 'QuotaExceededError' ? 'quota' : 'error';
   }
+}
+
+async function writePackMeta(meta: PackMetaRecord): Promise<boolean> {
+  return (await writePackMetaResult(meta)) === null;
 }
 
 async function deletePackMeta(packId: string): Promise<void> {
@@ -312,6 +339,17 @@ function classify(error: unknown): PackDownloadFailure {
   return 'error';
 }
 
+/**
+ * 取得のときの HTTP キャッシュの扱い（src/sw/sw.ts の fetchCacheMode と同じ規則）。
+ *  - assets/ の下: 'reload'。serve.py は /assets/ を immutable・1 年で返し、assets/packs/ は
+ *    版が変わっても名前が同じ。'no-store' だと HTTP キャッシュの古いものが残るので、
+ *    最新を取り、HTTP キャッシュも書き直す。
+ *  - それ以外: 'no-store'。HTTP キャッシュに書かない（Cache Storage にだけ置く）。
+ */
+export function fetchCacheMode(path: string): 'reload' | 'no-store' {
+  return path.startsWith('assets/') ? 'reload' : 'no-store';
+}
+
 async function fetchFile(
   packId: string,
   path: string,
@@ -322,7 +360,7 @@ async function fetchFile(
     try {
       res = await fetch(
         new Request(packFileUrl(path), {
-          cache: 'reload',
+          cache: fetchCacheMode(path),
           headers: { [PACK_DOWNLOAD_HEADER]: '1' },
         }),
       );
@@ -358,6 +396,12 @@ export function getPackError(packId: string): PackDownloadFailure | null {
   return lastErrors.get(packId) ?? null;
 }
 
+/** 取得の進み具合の知らせの間隔（ms）。SW の PROGRESS_INTERVAL_MS と同じ考え方で、この間隔にまとめる */
+export const PROGRESS_INTERVAL_MS = 150;
+
+/** 単調に進む時計（端末の時計合わせで戻らない。試験で差し替える） */
+let now: () => number = () => performance.now();
+
 async function doDownload(
   packId: string,
   entry: PackIndexEntry,
@@ -375,9 +419,32 @@ async function doDownload(
   const hashes = new Map<string, string | null>();
   let next = 0;
   let failure: unknown = null;
-  const report = () => {
+  // 1ファイルごとに画面を描き直さないよう、知らせは 150ms に1回までにまとめる。
+  // まだ知らせていない進みは、150ms 後に timer で知らせる。
+  // 終わり・失敗は flush で必ずすぐ知らせる（最後の数を落とさない）
+  let lastReport = now(); // 始まりの知らせは downloadPackFiles が出した直後
+  let dirty = false; // まだ知らせていない進みがある
+  let timer: ReturnType<typeof setTimeout> | null = null; // まだ知らせていない進みを時間で知らせる
+  const stopTimer = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const flush = () => {
+    stopTimer();
+    dirty = false;
+    lastReport = now();
     onProgress({ ...progress });
-    emit();
+    emit(false);
+  };
+  const report = () => {
+    dirty = true;
+    if (now() - lastReport >= PROGRESS_INTERVAL_MS) flush();
+    else if (timer === null) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (dirty) flush();
+      }, PROGRESS_INTERVAL_MS);
+    }
   };
   const worker = async (): Promise<void> => {
     while (failure === null) {
@@ -401,6 +468,7 @@ async function doDownload(
         report();
       } catch (e) {
         failure = e ?? new Error('unknown');
+        flush();
       }
     }
   };
@@ -408,6 +476,8 @@ async function doDownload(
     await Promise.all(
       Array.from({ length: Math.min(CONCURRENCY, Math.max(1, entry.files.length)) }, worker),
     );
+    if (dirty) flush(); // まだ知らせていない最後の進み（そろった数）を知らせる
+    stopTimer();
     if (failure !== null) {
       throw failure instanceof PackDownloadError
         ? failure
@@ -419,17 +489,23 @@ async function doDownload(
     // 計算できない環境（crypto.subtle が無い）では照合を省く
     if (got !== null && got !== entry.hash) throw new PackDownloadError(packId, 'mismatch');
   } catch (e) {
+    stopTimer();
     // 作りかけの新しいキャッシュだけを消す（旧パックのキャッシュは残す）
     await caches.delete(name).catch(() => undefined);
     throw e;
   }
-  await writePackMeta({
+  const saveFailure = await writePackMetaResult({
     packId,
     hash: entry.hash,
     bytes: entry.bytes,
     fileCount: entry.files.length,
     downloadedAt: Date.now(),
   });
+  if (saveFailure !== null) {
+    // 記録を書けないと、読み直したあとも missing のままになる。失敗として知らせる。
+    // 照合を済ませたキャッシュは残す（次の起動で reconcilePacks が記録を作り直す）
+    throw new PackDownloadError(packId, saveFailure, '取得の記録を保存できない');
+  }
   // 新しい版がそろってから、同じパックの他の版を消す
   for (const old of await packCacheNames()) {
     if (old.packId === packId && old.name !== name)
@@ -454,6 +530,7 @@ export function downloadPackFiles(
     doneBytes: 0,
     totalBytes: 0,
   };
+  finished.delete(packId);
   const promise = (async () => {
     if (!hasCaches()) throw new PackDownloadError(packId, 'unsupported');
     const index = await getPackIndex();
@@ -467,12 +544,13 @@ export function downloadPackFiles(
     progress.totalFiles = entry.files.length;
     progress.totalBytes = entry.bytes;
     onProgress({ ...progress });
-    emit();
+    emit(false);
     await doDownload(packId, entry, progress, onProgress);
   })();
   const tracked = promise.then(
     () => {
       lastErrors.delete(packId);
+      finished.add(packId);
     },
     (e: unknown) => {
       lastErrors.set(packId, e instanceof PackDownloadError ? e.reason : 'error');
@@ -517,6 +595,7 @@ export async function deletePackFiles(packId: string): Promise<void> {
   }
   await deletePackMeta(packId);
   lastErrors.delete(packId);
+  finished.delete(packId);
   emit();
 }
 
@@ -566,7 +645,14 @@ export const __testing = {
     indexPromise = null;
     inflight.clear();
     lastErrors.clear();
+    finished.clear();
     listeners.clear();
     seq = 0;
+    statusSeq = 0;
+    now = () => performance.now();
+  },
+  /** 進み具合の間引きに使う時刻を差し替える */
+  setNow(fn: () => number): void {
+    now = fn;
   },
 };

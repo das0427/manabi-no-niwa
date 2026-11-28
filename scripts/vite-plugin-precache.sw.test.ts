@@ -13,15 +13,20 @@ const MIN = 60_000;
 
 type Handler = (event: unknown) => void;
 
+type MatchCall = { url: string; ignoreSearch: boolean; cacheName?: string };
+
 function createFakeCaches() {
+  const calls: MatchCall[] = [];
   const store = new Map<string, Map<string, { text: string; status: number }>>();
   const cacheObject = (name: string) => ({
     async put(url: string, res: Response) {
       store.get(name)?.set(url, { text: await res.text(), status: res.status });
     },
   });
+  const stripSearch = (u: string) => u.split('?')[0] ?? u;
   return {
     store,
+    calls,
     api: {
       async open(name: string) {
         if (!store.has(name)) store.set(name, new Map());
@@ -33,10 +38,18 @@ function createFakeCaches() {
       async keys() {
         return [...store.keys()];
       },
-      async match(url: string, options?: { cacheName?: string }) {
+      async match(url: string, options?: { cacheName?: string; ignoreSearch?: boolean }) {
+        const ignoreSearch = options?.ignoreSearch === true;
+        calls.push({ url, ignoreSearch, cacheName: options?.cacheName });
         const names = options?.cacheName ? [options.cacheName] : [...store.keys()];
         for (const n of names) {
-          const hit = store.get(n)?.get(url);
+          const entries = store.get(n);
+          if (!entries) continue;
+          let hit = entries.get(url);
+          if (!hit && ignoreSearch) {
+            const key = stripSearch(url);
+            for (const [k, v] of entries) if (stripSearch(k) === key) hit = v;
+          }
           if (hit) return new Response(hit.text, { status: hit.status });
         }
         return undefined;
@@ -78,7 +91,19 @@ async function runSw(
     const res = responded === null ? null : await (responded as Promise<Response>);
     return res === null ? null : { status: res.status, text: await res.text() };
   };
-  return { fire, request };
+  /** 画面へのナビゲーション（mode が 'navigate' の要求）を送る */
+  const navigate = async (path: string) => {
+    let responded: Promise<Response> | null = null;
+    handlers.get('fetch')?.({
+      request: { method: 'GET', url: `${SCOPE}${path}`, mode: 'navigate', headers: new Headers() },
+      respondWith: (r: Response | Promise<Response>) => {
+        responded = Promise.resolve(r);
+      },
+    });
+    const res = responded === null ? null : await (responded as Promise<Response>);
+    return res === null ? null : { status: res.status, text: await res.text() };
+  };
+  return { fire, request, navigate };
 }
 
 async function seed(
@@ -253,5 +278,68 @@ describe('sw.js の fetch（配信の更新の窓口 /__manabi/…）', () => {
     expect(await sw.request('index.html')).toMatchObject({ status: 200 });
     expect(await sw.request('x/__manabi/update/status')).toMatchObject({ status: 200 });
     expect(await sw.request('__manabi-note.txt')).toMatchObject({ status: 200 });
+  });
+});
+
+describe('sw.js の fetch（照合の軽さ）', () => {
+  const AUDIO = 'audio/g3-sansu/q1.mp3';
+
+  async function setup() {
+    const fake = createFakeCaches();
+    const net: string[] = [];
+    const sw = await runSw('cur', ['index.html', 'packs.json', 'a.js'], fake, async (req) => {
+      const url = typeof req === 'string' ? req : req.url;
+      net.push(url);
+      if (url.endsWith('packs.json')) {
+        return new Response(
+          JSON.stringify({ 'g3-sansu': { files: [AUDIO], bytes: 1, hash: 'h2' } }),
+        );
+      }
+      return new Response(url.endsWith('index.html') ? 'index' : `net:${url.slice(SCOPE.length)}`);
+    });
+    await sw.fire('install');
+    net.length = 0;
+    fake.calls.length = 0;
+    return { fake, sw, net };
+  }
+
+  it('search の無い URL は ignoreSearch なしで照合する', async () => {
+    const { fake, sw } = await setup();
+    expect(await sw.request('a.js')).toEqual({ status: 200, text: 'net:a.js' });
+    expect(fake.calls.length).toBeGreaterThan(0);
+    expect(fake.calls.every((c) => !c.ignoreSearch)).toBe(true);
+  });
+
+  it('search のある URL は ignoreSearch 付きで照合する（?v=1 でも同じファイルに当たる）', async () => {
+    const { fake, sw, net } = await setup();
+    expect(await sw.request('a.js?v=1')).toEqual({ status: 200, text: 'net:a.js' });
+    expect(net).toEqual([]);
+    expect(fake.calls.length).toBeGreaterThan(0);
+    expect(fake.calls.every((c) => c.ignoreSearch)).toBe(true);
+  });
+
+  it('根の URL（と ?retired=1）へのナビゲーションは、パックのキャッシュを探す前に index.html を返す', async () => {
+    const { fake, sw, net } = await setup();
+    await (await fake.api.open('mnw-pack/g3-sansu@h2')).put(`${SCOPE}${AUDIO}`, new Response('p'));
+    for (const path of ['', '?retired=1', 'home']) {
+      fake.calls.length = 0;
+      expect(await sw.navigate(path)).toEqual({ status: 200, text: 'index' });
+      expect(fake.calls.map((c) => c.url)).toEqual([`${SCOPE}index.html`]);
+    }
+    expect(net).toEqual([]);
+  });
+
+  it('旧タブが他の版のパックを読む流れは今までどおり働く。外れたら照合し直さず fetch へ', async () => {
+    const { fake, sw, net } = await setup();
+    await (
+      await fake.api.open('mnw-pack/g3-sansu@h1')
+    ).put(`${SCOPE}other.bin`, new Response('old'));
+    expect(await sw.request('other.bin')).toEqual({ status: 200, text: 'old' });
+    fake.calls.length = 0;
+    expect(await sw.request('audio/none.mp3')).toEqual({ status: 200, text: 'net:audio/none.mp3' });
+    expect(net).toEqual([`${SCOPE}audio/none.mp3`]);
+    // 現在の版 → パック（他の版）の順に 1 回ずつ。ignoreSearch 付きの照合し直しはない
+    expect(fake.calls.map((c) => c.cacheName)).toEqual(['mnw-cur', 'mnw-pack/g3-sansu@h1']);
+    expect(fake.calls.every((c) => !c.ignoreSearch)).toBe(true);
   });
 });

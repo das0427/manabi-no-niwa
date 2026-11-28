@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DECODED_CACHE_MAX_BYTES,
+  FAILURE_TTL_MS,
   createAudioEngine,
   type AudioContextLike,
   type AudioDeps,
@@ -57,7 +59,7 @@ class FakeContext {
   resume = vi.fn(async () => {
     this.state = 'running';
   });
-  decodeAudioData = vi.fn(async () => ({ duration: 0.5 }));
+  decodeAudioData = vi.fn(async () => ({ duration: 0.5, length: 24000, numberOfChannels: 1 }));
   createGain() {
     return new FakeNode();
   }
@@ -512,5 +514,148 @@ describe('audio engine: sfx and volume', () => {
     engine.sfx('tap');
     const g = created[created.length - 1];
     expect(Math.max(...(g?.gain.points ?? []))).toBeCloseTo(0.25 * 0.4);
+  });
+});
+
+describe('audio engine: decoded audio cache (LRU)', () => {
+  const MIB = 1024 * 1024;
+  /** 1 本 8MiB（length 2Mi サンプル × 1ch × 4 バイト）。上限 32MiB なら 4 本まで */
+  const BIG = { duration: 0.5, length: 2 * MIB, numberOfChannels: 1 };
+
+  async function playKey(engine: ReturnType<typeof setup>['engine'], key: string) {
+    const p = engine.play(key);
+    await vi.advanceTimersByTimeAsync(1000);
+    return p;
+  }
+
+  async function setupBig(opts: Parameters<typeof setup>[0] = {}) {
+    const s = setup(opts);
+    s.ctx.decodeAudioData.mockImplementation(async () => BIG);
+    await s.engine.unlock();
+    return s;
+  }
+
+  it('drops the oldest voices when over the byte limit, keeping the total within it', async () => {
+    const { engine, fetched } = await setupBig();
+    for (const k of ['num.1', 'num.2', 'num.3', 'num.4', 'num.5']) await playKey(engine, k);
+    const stats = engine.__cacheStats();
+    expect(stats.bytes).toBeLessThanOrEqual(DECODED_CACHE_MAX_BYTES);
+    expect(stats).toEqual({ bytes: 32 * MIB, items: 4 });
+    expect(fetched).toHaveLength(5);
+  });
+
+  it('updates the order on use, so a recently played voice stays', async () => {
+    const { engine, fetched } = await setupBig();
+    for (const k of ['num.1', 'num.2', 'num.3', 'num.4']) await playKey(engine, k);
+    await playKey(engine, 'num.1'); // num.1 が新しくなり、いちばん古いのは num.2
+    await playKey(engine, 'num.5'); // 上限を超えて num.2 が外れる
+    expect(fetched).toHaveLength(5);
+    await playKey(engine, 'num.1');
+    expect(fetched).toHaveLength(5); // 残っている（取り直さない）
+    await playKey(engine, 'num.2');
+    expect(fetched).toHaveLength(6); // 外れていた
+  });
+
+  it('refetches an evicted voice and plays it again', async () => {
+    const { engine, ctx, fetched } = await setupBig();
+    for (const k of ['num.1', 'num.2', 'num.3', 'num.4', 'num.5']) await playKey(engine, k);
+    const before = ctx.log.length;
+    expect(await playKey(engine, 'num.1')).toBe('done');
+    expect(fetched.filter((u) => u.endsWith('/num.1.mp3'))).toHaveLength(2);
+    expect(ctx.log.length).toBe(before + 1);
+    expect(engine.__cacheStats().bytes).toBeLessThanOrEqual(DECODED_CACHE_MAX_BYTES);
+  });
+
+  it('does not drop the voices of the latest play even when they exceed the limit', async () => {
+    const { engine, fetched } = await setupBig();
+    const seq = ['num.1', 'num.2', 'num.3', 'num.4', 'num.5'];
+    const p = engine.play(seq);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await p).toBe('done');
+    expect(engine.__cacheStats().items).toBe(5);
+    expect(fetched).toHaveLength(5);
+  });
+
+  it('drops the excess left by a long sequence once a play of cached voices replaces it', async () => {
+    const { engine, fetched } = await setupBig();
+    const p = engine.play(['num.1', 'num.2', 'num.3', 'num.4', 'num.5']);
+    await vi.advanceTimersByTimeAsync(5000);
+    await p;
+    expect(engine.__cacheStats().bytes).toBeGreaterThan(DECODED_CACHE_MAX_BYTES);
+    await playKey(engine, 'num.5'); // cache hit only: no decode happens, so only play can evict
+    expect(engine.__cacheStats().bytes).toBeLessThanOrEqual(DECODED_CACHE_MAX_BYTES);
+    expect(fetched).toHaveLength(5);
+  });
+
+  it('does not evict a voice that is still loading, and does not refetch it', async () => {
+    const { engine, ctx, fetched } = setup();
+    const gate = { release: () => {} };
+    let calls = 0;
+    ctx.decodeAudioData.mockImplementation(async () => {
+      if (calls++ === 0) {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+      }
+      return BIG;
+    });
+    await engine.unlock();
+    void engine.play(['num.1', 'num.2', 'num.3', 'num.4', 'num.5', 'num.6']);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(engine.__cacheStats().items).toBe(5); // num.2-6 decoded; num.1 (the oldest) is still loading
+    await playKey(engine, 'num.6'); // recent keys change: evicts down to the limit
+    expect(engine.__cacheStats().items).toBe(4); // num.2 went
+    const again = engine.play('num.1'); // still loading: waits for the same fetch
+    await vi.advanceTimersByTimeAsync(10);
+    gate.release();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await again).toBe('done');
+    expect(fetched.filter((u) => u.endsWith('/num.1.mp3'))).toHaveLength(1);
+  });
+
+  it('fetches once when the same voice is queued twice right after a failure is forgotten', async () => {
+    const missing = ['num.9'];
+    const { engine, fetched } = setup({ missing });
+    await engine.unlock();
+    await playKey(engine, 'num.9');
+    expect(fetched).toHaveLength(1);
+    missing.length = 0;
+    await vi.advanceTimersByTimeAsync(FAILURE_TTL_MS);
+    const p = engine.play(['num.9', 'num.9']);
+    await vi.advanceTimersByTimeAsync(2000);
+    await p;
+    expect(fetched).toHaveLength(2);
+  });
+
+  it('forgets a failure after a while and refetches (a pack that arrives later sounds)', async () => {
+    const missing = ['num.9'];
+    const { engine, ctx, speech, fetched } = setup({ missing });
+    await engine.unlock();
+    await playKey(engine, 'num.9');
+    expect(speech?.spoken).toHaveLength(1);
+    expect(fetched).toHaveLength(1);
+    await playKey(engine, 'num.9'); // 忘れる前は取り直さない
+    expect(fetched).toHaveLength(1);
+    missing.length = 0; // 教材パックが届いた
+    await vi.advanceTimersByTimeAsync(FAILURE_TTL_MS);
+    const before = ctx.log.length;
+    await playKey(engine, 'num.9');
+    expect(fetched).toHaveLength(2);
+    expect(ctx.log.length).toBe(before + 1);
+    expect(engine.__cacheStats().items).toBe(1);
+  });
+
+  it('measures the failure age with a monotonic clock, not the wall clock', async () => {
+    const missing = ['num.9'];
+    const { engine, fetched } = setup({ missing });
+    await engine.unlock();
+    await playKey(engine, 'num.9');
+    expect(fetched).toHaveLength(1);
+    missing.length = 0;
+    // 壁時計を1分戻しても（端末の時計合わせ）、単調な時計の経過は変わらない
+    vi.setSystemTime(Date.now() - 60_000);
+    await vi.advanceTimersByTimeAsync(FAILURE_TTL_MS);
+    await playKey(engine, 'num.9');
+    expect(fetched).toHaveLength(2);
   });
 });

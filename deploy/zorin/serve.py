@@ -14,7 +14,9 @@
 - ポートが使用中のときは、別のポートへ逃げずに終了する（終了コード 3）。
 - アクセスログは出さない。
 - HTTP/1.1 の keep-alive で配る（事前保存の約1万600件で接続を作り続けないため）。何もしない接続は 30 秒で閉じる。
-  GET・HEAD 以外と、本文を持つ要求と、エラー応答は、応答のあと接続を閉じる（読み残した本文を次の要求として読まないため）。
+  GET・HEAD 以外と、本文を持つ要求と、静的な配信のエラー（send_error）は、応答のあと接続を閉じる
+  （読み残した本文を次の要求として読まないため）。更新の窓口のエラー（JSON）は、GET・HEAD なら接続を残す。
+  接続が残っていても、次の要求を毎回同じ守り（Host・Sec-Fetch-Site）で確かめる。
 - /__manabi/health は {"app":"manabi-no-niwa","version":...} を返す。
   別のアプリがポートを使っていないかを、起動スクリプトが確認するために使う。
 - /__manabi/update/ は更新の窓口（deploy/zorin/mnwupdate/。docs/expansion/updater-design.md）。
@@ -126,9 +128,28 @@ class Handler(SimpleHTTPRequestHandler):
             or self.request_version != "HTTP/1.1"
             or "Transfer-Encoding" in self.headers
             or any(v.strip() != "0" for v in self.headers.get_all("Content-Length", ()))
+            # 壊れた見出しの行（コロンの無い行など）より後ろは、見出しとして読まれない。後ろに本文の見出しがあっても見えない
+            or self.headers.defects
         ):
             self.close_connection = True
         return True
+
+    def copyfile(self, source, outputfile):
+        # Content-Length に出した長さまでしか送らない（送っている途中でファイルが伸びても、次の応答に混ざらない）。
+        # 足りなかったとき（縮んだとき）は、相手が残りを待ち続けないよう接続を閉じる
+        limit = getattr(self, "_body_length", None)
+        if limit is None:
+            super().copyfile(source, outputfile)
+            return
+        sent = 0
+        while sent < limit:
+            chunk = source.read(min(65536, limit - sent))
+            if not chunk:
+                break
+            outputfile.write(chunk)
+            sent += len(chunk)
+        if sent < limit:
+            self.close_connection = True
 
     def handle_expect_100(self):
         # 中間の応答には見出しを足さない（end_headers の足し分と閉じる判定を通さない）
@@ -171,6 +192,7 @@ class Handler(SimpleHTTPRequestHandler):
         self._corp_sent = False
         self._length_sent = False
         self._conn_sent = False
+        self._body_length = None
         super().send_response(code, message)
 
     def send_header(self, keyword, value):
@@ -183,6 +205,10 @@ class Handler(SimpleHTTPRequestHandler):
             self._corp_sent = True
         elif name == "content-length":
             self._length_sent = True
+            try:
+                self._body_length = int(value)
+            except (TypeError, ValueError):
+                self._body_length = None
         elif name == "connection":
             self._conn_sent = True
         super().send_header(keyword, value)

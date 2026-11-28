@@ -530,9 +530,9 @@ def http_call(port, method, path, headers=None, body=None, host=None):
         conn.close()
 
 
-def raw_http(port, payload, timeout=2.0, stop_after=None):
+def raw_http(port, payload, timeout=2.0, stop_after=None, stop_count=1):
     """生のバイトを送り、閉じられるか時間切れまで受ける。-> (受けたバイト, 相手が閉じたか)。
-    stop_after に bytes を渡すと、それが揃った時点で（閉じなくても）返す"""
+    stop_after に bytes を渡すと、それが stop_count 回出そろった時点で（閉じなくても）返す"""
     sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     got = b""
     closed = False
@@ -550,7 +550,7 @@ def raw_http(port, payload, timeout=2.0, stop_after=None):
                 closed = True
                 break
             got += chunk
-            if stop_after is not None and stop_after in got:
+            if stop_after is not None and got.count(stop_after) >= stop_count:
                 break
     finally:
         sock.close()

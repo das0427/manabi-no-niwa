@@ -269,16 +269,17 @@ class KeepAliveTest(ApiCase):
         c = self.conn()
         r = self.get_status(c)
         self.assertEqual((r.status, r.will_close), (200, False))
-        local = c.sock.getsockname()
         r = self.get_status(c, site="cross-site")  # 2 回目も毎回確かめる
         self.assertEqual(r.status, 403)
         c.close()
         c = self.conn()
         self.get_status(c)
-        self.assertEqual(c.sock.getsockname() != local, True)
+        local = c.sock.getsockname()
         r = self.get_status(c, host="evil.example")
         self.assertEqual(r.status, 403)  # 窓口の 403 は send_json なので接続は残るが、次の要求も確かめる
+        self.assertFalse(r.will_close)
         self.assertEqual(self.get_status(c).status, 200)
+        self.assertEqual(c.sock.getsockname(), local)
         c.close()
 
     def test_valid_post_closes_and_trailing_bytes_are_not_a_request(self):
@@ -324,7 +325,10 @@ class KeepAliveTest(ApiCase):
         sock.sendall(payload)
         interim = b""
         while BRB not in interim:
-            interim += sock.recv(4096)
+            chunk = sock.recv(4096)
+            if not chunk:
+                self.fail("100 Continue の前に閉じられた: %r" % interim)
+            interim += chunk
         self.assertEqual(interim, b"HTTP/1.1 100 Continue" + BRB)
         sock.sendall(body)
         rest = b""
@@ -339,8 +343,22 @@ class KeepAliveTest(ApiCase):
         server = self.start(None, "custom-dir")
         port = server.server_address[1]
         follow = self.request_bytes("GET", PREFIX + "status", post=False, port=port)
-        payload = self.request_bytes("POST", PREFIX + "check", ["Content-Length: 2"], b"{}" + follow, port=port)
-        got, closed = raw_http(port, payload)
+        head = self.request_bytes("POST", PREFIX + "check", ["Content-Length: 2"], port=port)
+        sock = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+        self.addCleanup(sock.close)
+        sock.sendall(head)  # 見出しだけ。本文を読み終えてから断るので、まだ応答は来ない
+        with self.assertRaises(socket.timeout):
+            sock.recv(4096)
+        sock.sendall(b"{}" + follow)
+        sock.settimeout(5)
+        got = b""
+        closed = False
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                closed = True
+                break
+            got += chunk
         self.assertTrue(closed)
         self.assertTrue(got.startswith(b"HTTP/1.1 404"), got[:30])
         self.assertIn(b"unsupported", got)

@@ -488,7 +488,7 @@ class KeepAliveTest(ServeCase):
     """HTTP/1.1 の keep-alive: 本文の無い GET・HEAD だけ接続を残し、ほかは閉じる（事前保存の約1万600接続を減らす）"""
 
     def start_in_process(self):
-        dist = os.path.join(self.tmp, "ka-dist")
+        dist = self.dist = os.path.join(self.tmp, "ka-dist")
         os.makedirs(os.path.join(dist, "assets"))
         with open(os.path.join(dist, "index.html"), "w") as f:
             f.write("<html>" + "x" * 5000 + "</html>")
@@ -645,9 +645,61 @@ class KeepAliveTest(ServeCase):
 
     def test_two_pipelined_requests_get_two_responses(self):
         one = "GET /assets/a.js HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
-        got, closed = self.raw(one + one, stop_after=b"let a = 1;let a = 1;")
+        got, closed = self.raw(one + one, stop_after=b"let a = 1;", stop_count=2)
         self.assertFalse(closed)
         self.assertEqual(got.count(b"HTTP/1.1 200"), 2)
+
+    def test_http_10_with_keep_alive_is_closed_with_one_connection_close(self):
+        got, closed = self.raw("GET / HTTP/1.0\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n" % self.host)
+        self.assertTrue(closed, got)
+        self.assertEqual(got.count(b"HTTP/1."), 1, got)
+        self.assertEqual(got.lower().split(b"\r\n\r\n", 1)[0].count(b"connection: close"), 1)
+
+    def test_idle_timeout_is_30_seconds(self):
+        self.assertEqual(serve.IDLE_TIMEOUT, 30)
+        self.assertEqual(serve.Handler.timeout, serve.IDLE_TIMEOUT)
+
+    def test_malformed_header_line_closes(self):
+        # コロンの無い行で見出しの解析が終わり、後ろの Content-Length は見出しとして読まれない。後ろの本文を次の要求にしない
+        follow = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        text = "GET / HTTP/1.1\r\nHost: %s\r\nbroken line\r\nContent-Length: %d\r\n\r\n%s" % (
+            self.host,
+            len(follow),
+            follow,
+        )
+        got, closed = self.raw(text)
+        self.assertTrue(closed, got)
+        self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
+        self.assertIn(b"connection: close", got.lower())
+
+    def test_file_that_grows_after_content_length_sends_only_that_length(self):
+        original = serve.Handler.copyfile
+
+        def grow_then_copy(handler, source, outputfile):
+            with open(os.path.join(self.dist, "assets", "a.js"), "ab") as f:
+                f.write(b"EXTRA-BYTES")  # Content-Length を出したあとに伸びる
+            original(handler, source, outputfile)
+
+        one = "GET /assets/a.js HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        two = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        with mock.patch.object(serve.Handler, "copyfile", grow_then_copy):
+            got, closed = self.raw(one + two, stop_after=b"</html>")
+        self.assertNotIn(b"EXTRA", got)
+        self.assertEqual(got.count(b"HTTP/1.1 200"), 2, got)
+        self.assertFalse(closed)
+
+    def test_file_that_shrinks_closes_the_connection(self):
+        original = serve.Handler.copyfile
+
+        def shrink_then_copy(handler, source, outputfile):
+            with open(os.path.join(self.dist, "assets", "a.js"), "wb") as f:
+                f.write(b"let")  # 送る途中で 3 バイトに縮む
+            original(handler, source, outputfile)
+
+        one = "GET /assets/a.js HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        with mock.patch.object(serve.Handler, "copyfile", shrink_then_copy):
+            got, closed = self.raw(one, timeout=3.0)
+        self.assertTrue(closed, got)
 
     def test_idle_connection_is_closed_quietly(self):
         with mock.patch.object(serve.Handler, "timeout", 0.3):

@@ -91,7 +91,7 @@
 - 見本パック入りの組み立ては、`test.beforeAll` でワーカーごとに一度だけ行う。vite には public を写させず（`copyPublicDir: false`）、組み立てたあとで public の音声以外を写し、音声はつないで入れ、`finalizeDist` で作り直す。
 - 全件の事前保存の待ちは、保存するファイルの数から決める（`precacheWait`。1ファイル10ミリ秒で、下限は直す前の待ち: offline 30秒・packs 60秒。音声を置かないビルドはコアが 2,375 ファイルで、offline の 3,000・packs の 6,000 より少ないので下限のまま）。テストの制限には、延びた待ち（待ち − 下限）を全件の事前保存の回数だけ足す（`precacheExtra`）。
 - 写しを変える補助（`prepareDist` の addFiles・removeFiles・breakFiles、packs.spec の breakA）は、つないだフォルダの中のパスを渡されるとエラーになる（消す・書くとリンク先の元の dist が変わるため）。音声をつなぐ補助も、リンク先が元の dist の外にあれば、つながずにエラーにする。後始末は、リンクを外してから消す。
-- 流し方: 音声入りの dist は --workers=1 で流す（PREPARE_TIMEOUT の 180秒はこの前提）。Windows では、3つの spec を続けて流すと、全件の事前保存を行う試験が一時ポートの不足で落ちることがある（0d9bedb のあとに、21件のうち3件が落ちた）。そのあと serve.py を keep-alive にした。新旧の測りは quality.md にある。TIME_WAIT の接続が 300 を下回るまで待ってから1件ずつ流すと、その3件は通った。ただし (1)(2)(6) は、前に1回、原因の分からない失敗があった。その後、単独で12回、「全 9 モード」のあとに続けて10回の計22回流して再現しなかった。準備の待ちで失敗すると、準備の様子（Service Worker の状態・キャッシュの件数）が失敗の説明に出る。
+- 流し方: 音声入りの dist は --workers=1 で流す（PREPARE_TIMEOUT の 180秒はこの前提）。Windows では、3つの spec を続けて流すと、全件の事前保存を行う試験が一時ポートの不足で落ちることがある（0d9bedb のあとに、21件のうち3件が落ちた）。TIME_WAIT の接続が 300 を下回るまで待ってから1件ずつ流すと、その3件は通った。ただし (1)(2)(6) は、前に1回、原因の分からない失敗があった。その後、単独で12回、「全 9 モード」のあとに続けて10回の計22回流して再現しなかった。準備の待ちで失敗すると、準備の様子（Service Worker の状態・キャッシュの件数）が失敗の説明に出る。そのあと serve.py を keep-alive にした。新旧の測りと、続けて流した21件の結果は quality.md にある。
 - 音声入りの Firefox は、Service Worker の寿命で offline・packs が落ちる。アプリの問題だが、依頼者の判断（2026-11-28）で対応しない（handover.md B）。
 
 **更新の仕組みの単体・結合の試験**（docs/expansion/updater-design.md 11 章・16 章）:
@@ -108,9 +108,9 @@
 - シェル（bash が無ければ skip）: `test_manabi_sh.py`（使うブラウザの種類が `focus`・`wait` に渡る・`MANABI_BROWSER` を評価しない）、`test_install_sh.py`（偽の `sync`・`mv`・`rm` で入れ替えの前後の `sync` の順・`switch-broken` を先に戻す・戻せないとき止まる）。
 - リリースの道具（vitest）: `scripts/release-lib.test.ts`（使い捨ての git リポジトリで、配布に入れるファイルの選び方・元がクリーンでないと止まること・リンク・`dist` の除外・`sw.js` の一覧と `packs.json` が zip に入るファイルにそろっていること・一覧の contentId・版の形と数での比較・タグの読み取り・既にあるタグが HEAD を指しているか・作業ツリーが CRLF でも、追跡済みの配布ファイルが HEAD の blob と同じバイトで入ること。`package-release.ts` を使い捨てのリポジトリの中で本当に動かす通し 11 件）。
 
-**serve.py の keep-alive（next/keepalive）で足した Python の試験**。直しを外すと落ちることは、一部しか確かめていない（ファイルが伸びる・縮む、壊れた見出しの行の3件は、古い serve.py で落ちる）。
-- `test_serve.py`（KeepAliveTest）: 同じ接続で続けて取れる・静的な配信のエラーと、GET・HEAD 以外は `Connection: close` が1つだけ付いて閉じる・HTTP/1.0 に `Connection: keep-alive` を付けても閉じる・本文を持つ GET を次の要求として読まない・壊れた見出しの行があると閉じる・ファイルが伸びても `Content-Length` の長さまでしか送らない・縮んだら閉じる・時間切れ（試験では短くする）で記録が出ない・`Handler.timeout` が30秒・TCP_NODELAY。
-- `test_api.py`（KeepAliveTest）: 窓口の GET は毎回守りを確かめる・窓口のエラー（JSON）は接続を残す・本文を読み終えてから断る・`Expect: 100-continue` の応答に見出しが付かない。`test_integration.py`: 更新のあいだ持っていた接続が、再起動で閉じられる。
+**serve.py の keep-alive（next/keepalive）で足した Python の試験**。直す前の serve.py（14f73a5）で落ちることを確かめたのは、新しく足した3件（ファイルが伸びる・縮む、壊れた見出しの行）だけ。ほかの試験は、直しを外して確かめていない。単独の CR の1件は、`get_payload()` の判定を外して落ちることを確かめた。
+- `test_serve.py`（KeepAliveTest）: 同じ接続で続けて取れる・静的な配信のエラーと、GET・HEAD 以外は `Connection: close` が1つだけ付いて閉じる・HTTP/1.0 に `Connection: keep-alive` を付けても閉じる・本文を持つ GET を次の要求として読まない・壊れた見出しの行があると閉じる・単独の CR で見出しが途中で終わっても閉じる・ファイルが伸びても `Content-Length` の長さまでしか送らない・縮んだら閉じる・時間切れ（試験では短くする）で記録が出ない・`Handler.timeout` が30秒・TCP_NODELAY。
+- `test_api.py`（KeepAliveTest）: 窓口の GET は毎回守りを確かめる・窓口のエラー（JSON）は接続を残す・本文を読み終えてから断る・`Expect: 100-continue` の応答に見出しが付かない。`test_integration.py`: 更新のあいだ持っていた接続が閉じられる（再起動で閉じたのか、30秒の時間切れで閉じたのかは区別していない）。
 - E2E（`e2e/serve.spec.ts`）は keep-alive を確かめていない。
 
 **使いやすさの直し（FX。2.1.0）で足した試験**（記録は docs/expansion/ab-evaluations.md・handover.md B4）。どれも、直しを外すと落ちることを確かめた（FX03・FX04・FX06 は配置の作業で直っていたので、外して落ちるかは試していない）。

@@ -672,6 +672,17 @@ class KeepAliveTest(ServeCase):
         self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
         self.assertIn(b"connection: close", got.lower())
 
+    def test_lone_cr_in_header_closes(self):
+        # 単独の CR で見出しが途中で終わり、後ろの Transfer-Encoding や Content-Length は本文として残る。次の要求にしない
+        follow = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        for line in ("Transfer-Encoding: chunked", "Content-Length: %d" % len(follow)):
+            with self.subTest(line=line):
+                text = "GET / HTTP/1.1\r\nHost: %s\r\nX-A: a\r\r\n%s\r\n\r\n%s" % (self.host, line, follow)
+                got, closed = self.raw(text)
+                self.assertTrue(closed, got)
+                self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
+                self.assertIn(b"connection: close", got.lower())
+
     def test_file_that_grows_after_content_length_sends_only_that_length(self):
         original = serve.Handler.copyfile
 

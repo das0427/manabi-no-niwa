@@ -14,8 +14,8 @@
 - ポートが使用中のときは、別のポートへ逃げずに終了する（終了コード 3）。
 - アクセスログは出さない。
 - HTTP/1.1 の keep-alive で配る（事前保存の約1万600件で接続を作り続けないため）。何もしない接続は 30 秒で閉じる。
-  GET・HEAD 以外と、本文を持つ要求と、静的な配信のエラー（send_error）は、応答のあと接続を閉じる
-  （読み残した本文を次の要求として読まないため）。更新の窓口のエラー（JSON）は、GET・HEAD なら接続を残す。
+  GET・HEAD 以外と、本文を持つ要求は、応答のあと接続を閉じる（読み残した本文を次の要求として読まないため）。
+  静的な配信のエラー（send_error）も閉じる。更新の窓口のエラー（JSON）は、GET・HEAD なら接続を残す。
   接続が残っていても、次の要求を毎回同じ守り（Host・Sec-Fetch-Site）で確かめる。
 - /__manabi/health は {"app":"manabi-no-niwa","version":...} を返す。
   別のアプリがポートを使っていないかを、起動スクリプトが確認するために使う。
@@ -130,6 +130,8 @@ class Handler(SimpleHTTPRequestHandler):
             or any(v.strip() != "0" for v in self.headers.get_all("Content-Length", ()))
             # 壊れた見出しの行（コロンの無い行など）より後ろは、見出しとして読まれない。後ろに本文の見出しがあっても見えない
             or self.headers.defects
+            # 単独の CR で見出しが途中で終わったときは、残りが本文として残る
+            or self.headers.get_payload()
         ):
             self.close_connection = True
         return True

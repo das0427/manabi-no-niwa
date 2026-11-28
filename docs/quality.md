@@ -118,7 +118,7 @@ offline・packs・serve の E2E の写し方と組み立て方を直し、音声
   - 14f73a5 で serve・offline・packs を続けて流して、21件すべて合格しました（4.4分、TIME_WAIT の最大 196）。keep-alive の前は21件中17件で、落ちた4件はどれも一時ポートの不足でした。
   - 02f4dd7 で同じく21件すべて合格しました（4.1分、TIME_WAIT の最大 272）。02f4dd7 で e2e:update の12件も合格しました。
   - 合格の割合は、(3)(5) の単独3回と、続けて流した2回しか見ていません。ERR_ADDRESS_IN_USE の件数は数えていません。
-- Python の試験の全体（deploy/tests）は、428件を流し、414件が合格、14件がスキップしました（この commit の試験を足したあと。202秒）。1回前の流しでは、test_api の test_content_length が1件、接続が中止されて落ちました（直す前の serve.py でも約1割で起きる、前からの不安定な試験）。Linux（Zorin）では試していません。
+- Python の試験の全体（deploy/tests）は、428件を流し、414件が合格、14件がスキップしました（43af265、202秒）。その前の流しでは、test_api の test_content_length が1件、接続が中止されて（WinError 10053）落ちました。test_api の GuardTest を30回ずつ流すと、keep-alive にする前の main の serve.py でも、keep-alive の serve.py でも4回ずつ同じ形で落ちたので、前からの不安定な試験です。Linux（Zorin）では試していません。
 
 結果: 音声入りの dist・Firefox
 0d9bedb の前に測った結果です。0d9bedb のあとは、音声入りの dist では流していません（Firefox には対応しないと決めたためです）。

@@ -2,6 +2,7 @@
 """serve.py: --self-test・--check-update・更新の仕組みが動かない置き場・読み込み失敗でも配信する（設計 5.1・5.8 節）"""
 import errno
 import functools
+import http.client
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from http.server import SimpleHTTPRequestHandler
@@ -24,6 +26,7 @@ from helpers import (
     http_call,
     install_app,
     not_root,
+    raw_http,
     remove_dir,
     tree,
     wait_until,
@@ -479,6 +482,266 @@ class BadPathTest(ServeCase):
                 with mock.patch.object(sys, "stderr", err):
                     server.handle_error(None, ("127.0.0.1", 1))
         self.assertEqual(err.getvalue(), "")
+
+
+class KeepAliveTest(ServeCase):
+    """HTTP/1.1 の keep-alive: 本文の無い GET・HEAD だけ接続を残し、ほかは閉じる（事前保存の約1万600接続を減らす）"""
+
+    def start_in_process(self):
+        dist = self.dist = os.path.join(self.tmp, "ka-dist")
+        os.makedirs(os.path.join(dist, "assets"))
+        with open(os.path.join(dist, "index.html"), "w") as f:
+            f.write("<html>" + "x" * 5000 + "</html>")
+        with open(os.path.join(dist, "assets", "a.js"), "w") as f:
+            f.write("let a = 1;")
+        port = free_port()
+        self.accepted = []
+        original_setup = serve.Handler.setup
+
+        def setup(handler):
+            original_setup(handler)
+            self.accepted.append(handler.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+        patcher = mock.patch.object(serve.Handler, "setup", setup)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        server = serve.QuietServer(("127.0.0.1", port), functools.partial(serve.Handler, directory=dist))
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(10)
+
+        self.addCleanup(stop)
+        return port
+
+    def setUp(self):
+        super().setUp()
+        self.port = self.start_in_process()
+        self.host = "127.0.0.1:%d" % self.port
+        self.err = io.StringIO()
+        patcher = mock.patch.object(sys, "stderr", self.err)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def conn(self):
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+
+    def request(self, c, method, path, headers=None):
+        c.putrequest(method, path, skip_host=True)
+        c.putheader("Host", self.host)
+        for k, v in (headers or {}).items():
+            c.putheader(k, v)
+        c.endheaders()
+        return c.getresponse()
+
+    def raw(self, text, **kwargs):
+        return raw_http(self.port, text.encode("latin-1"), **kwargs)
+
+    def assert_quiet(self):
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_two_gets_share_one_connection(self):
+        c = self.conn()
+        r1 = self.request(c, "GET", "/")
+        self.assertEqual(r1.version, 11)
+        self.assertFalse(r1.will_close)
+        body1 = r1.read()
+        self.assertEqual(len(body1), int(r1.getheader("Content-Length")))
+        port1 = c.sock.getsockname()[1]
+        r2 = self.request(c, "GET", "/assets/a.js")
+        self.assertFalse(r2.will_close)
+        self.assertEqual(r2.read(), b"let a = 1;")
+        self.assertEqual(c.sock.getsockname()[1], port1)
+        c.close()
+        self.assert_quiet()
+
+    def test_head_then_get(self):
+        c = self.conn()
+        r1 = self.request(c, "HEAD", "/")
+        length = int(r1.getheader("Content-Length"))
+        self.assertEqual(r1.read(), b"")
+        self.assertFalse(r1.will_close)
+        r2 = self.request(c, "GET", "/")
+        self.assertEqual(len(r2.read()), length)
+        c.close()
+
+    def test_several_routes_on_one_connection(self):
+        c = self.conn()
+        r = self.request(c, "GET", serve.HEALTH_PATH)
+        self.assertEqual(json.loads(r.read())["app"], serve.APP_NAME)
+        self.assertFalse(r.will_close)
+        r = self.request(c, "GET", "/assets")  # ディレクトリの 301
+        self.assertEqual((r.status, r.getheader("Content-Length")), (301, "0"))
+        self.assertEqual(r.read(), b"")
+        self.assertFalse(r.will_close)
+        r = self.request(c, "GET", "/assets/a.js")
+        last = r.getheader("Last-Modified")
+        r.read()
+        r = self.request(c, "GET", "/assets/a.js", {"If-Modified-Since": last})  # 304
+        self.assertEqual(r.status, 304)
+        self.assertEqual(r.read(), b"")
+        self.assertFalse(r.will_close)
+        r = self.request(c, "GET", "/")
+        self.assertEqual(r.status, 200)
+        r.read()
+        c.close()
+        self.assert_quiet()
+
+    def test_errors_close_with_exactly_one_connection_close(self):
+        cases = {
+            "404": "GET /nothing HTTP/1.1\r\nHost: {h}\r\n\r\n",
+            "nul": "GET /%00 HTTP/1.1\r\nHost: {h}\r\n\r\n",
+            "bad host": "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            "405": "POST / HTTP/1.1\r\nHost: {h}\r\nContent-Length: 0\r\n\r\n",
+            "501": "PUT / HTTP/1.1\r\nHost: {h}\r\nContent-Length: 0\r\n\r\n",
+            "unknown method": "FROB / HTTP/1.1\r\nHost: {h}\r\n\r\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                got, closed = self.raw(text.replace("{h}", self.host))
+                self.assertTrue(closed, got)
+                head = got.split(b"\r\n\r\n", 1)[0].lower()
+                self.assertEqual(head.count(b"connection: close"), 1, got)
+                self.assertEqual(got.count(b"HTTP/1."), 1, got)
+
+    def test_broken_request_line_closes(self):
+        # 版を読めない要求は HTTP/0.9 扱いで、見出しなしの 400 を返して閉じる
+        for text in ("GET / HTTP/1.x\r\n\r\n", "GARBAGE\r\n\r\n"):
+            with self.subTest(text):
+                got, closed = self.raw(text)
+                self.assertTrue(closed)
+                self.assertIn(b"Error code: 400", got)
+
+    def test_bad_host_on_second_request_is_403_and_closes(self):
+        text = "GET / HTTP/1.1\r\nHost: %s\r\n\r\nGET / HTTP/1.1\r\nHost: evil.example\r\n\r\n" % self.host
+        got, closed = self.raw(text)
+        self.assertTrue(closed)
+        self.assertEqual(got.count(b"HTTP/1.1 200"), 1)
+        self.assertEqual(got.count(b"HTTP/1.1 403"), 1)
+
+    def test_get_with_a_body_closes_and_does_not_read_it_as_a_request(self):
+        follow = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        for name, extra, body in (
+            ("content-length", "Content-Length: %d\r\n" % len(follow), follow),
+            ("chunked", "Transfer-Encoding: chunked\r\n", "%x\r\n%s\r\n0\r\n\r\n" % (len(follow), follow)),
+        ):
+            with self.subTest(name):
+                text = "GET / HTTP/1.1\r\nHost: %s\r\n%s\r\n%s" % (self.host, extra, body)
+                got, closed = self.raw(text)
+                self.assertTrue(closed)
+                self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
+                self.assertIn(b"connection: close", got.lower())
+
+    def test_http_10_and_connection_close_are_closed(self):
+        got, closed = self.raw("GET / HTTP/1.0\r\nHost: %s\r\n\r\n" % self.host)
+        self.assertTrue(closed)
+        self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:20])
+        got, closed = self.raw("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % self.host)
+        self.assertTrue(closed)
+        self.assertEqual(got.lower().split(b"\r\n\r\n", 1)[0].count(b"connection: close"), 1)
+
+    def test_two_pipelined_requests_get_two_responses(self):
+        one = "GET /assets/a.js HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        got, closed = self.raw(one + one, stop_after=b"let a = 1;", stop_count=2)
+        self.assertFalse(closed)
+        self.assertEqual(got.count(b"HTTP/1.1 200"), 2)
+
+    def test_http_10_with_keep_alive_is_closed_with_one_connection_close(self):
+        got, closed = self.raw("GET / HTTP/1.0\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n" % self.host)
+        self.assertTrue(closed, got)
+        self.assertEqual(got.count(b"HTTP/1."), 1, got)
+        self.assertEqual(got.lower().split(b"\r\n\r\n", 1)[0].count(b"connection: close"), 1)
+
+    def test_idle_timeout_is_30_seconds(self):
+        self.assertEqual(serve.IDLE_TIMEOUT, 30)
+        self.assertEqual(serve.Handler.timeout, serve.IDLE_TIMEOUT)
+
+    def test_malformed_header_line_closes(self):
+        # コロンの無い行で見出しの解析が終わり、後ろの Content-Length は見出しとして読まれない。後ろの本文を次の要求にしない
+        follow = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        text = "GET / HTTP/1.1\r\nHost: %s\r\nbroken line\r\nContent-Length: %d\r\n\r\n%s" % (
+            self.host,
+            len(follow),
+            follow,
+        )
+        got, closed = self.raw(text)
+        self.assertTrue(closed, got)
+        self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
+        self.assertIn(b"connection: close", got.lower())
+
+    def test_lone_cr_in_header_closes(self):
+        # 単独の CR で見出しが途中で終わり、後ろの Transfer-Encoding や Content-Length は本文として残る。次の要求にしない
+        follow = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        for line in ("Transfer-Encoding: chunked", "Content-Length: %d" % len(follow)):
+            with self.subTest(line=line):
+                text = "GET / HTTP/1.1\r\nHost: %s\r\nX-A: a\r\r\n%s\r\n\r\n%s" % (self.host, line, follow)
+                got, closed = self.raw(text)
+                self.assertTrue(closed, got)
+                self.assertEqual(got.count(b"HTTP/1.1 "), 1, got)
+                self.assertIn(b"connection: close", got.lower())
+
+    def test_file_that_grows_after_content_length_sends_only_that_length(self):
+        original = serve.Handler.copyfile
+
+        def grow_then_copy(handler, source, outputfile):
+            with open(os.path.join(self.dist, "assets", "a.js"), "ab") as f:
+                f.write(b"EXTRA-BYTES")  # Content-Length を出したあとに伸びる
+            original(handler, source, outputfile)
+
+        one = "GET /assets/a.js HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        two = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        with mock.patch.object(serve.Handler, "copyfile", grow_then_copy):
+            got, closed = self.raw(one + two, stop_after=b"</html>")
+        self.assertNotIn(b"EXTRA", got)
+        self.assertEqual(got.count(b"HTTP/1.1 200"), 2, got)
+        self.assertFalse(closed)
+
+    def test_file_that_shrinks_closes_the_connection(self):
+        original = serve.Handler.copyfile
+
+        def shrink_then_copy(handler, source, outputfile):
+            with open(os.path.join(self.dist, "assets", "a.js"), "wb") as f:
+                f.write(b"let")  # 送る途中で 3 バイトに縮む
+            original(handler, source, outputfile)
+
+        one = "GET /assets/a.js HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host
+        with mock.patch.object(serve.Handler, "copyfile", shrink_then_copy):
+            got, closed = self.raw(one, timeout=3.0)
+        self.assertTrue(closed, got)
+
+    def test_idle_connection_is_closed_quietly(self):
+        with mock.patch.object(serve.Handler, "timeout", 0.3):
+            got, closed = self.raw("GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host, timeout=3.0)
+        self.assertTrue(closed)
+        self.assertIn(b"HTTP/1.1 200", got)
+        self.assert_quiet()
+
+    def test_response_without_content_length_closes(self):
+        def send_head(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/plain")
+            handler.end_headers()
+            handler.wfile.write(b"abc")
+            return None
+
+        with mock.patch.object(serve.Handler, "_send_head", send_head):
+            got, closed = self.raw("GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % self.host)
+        self.assertTrue(closed)
+        self.assertEqual(got.lower().split(b"\r\n\r\n", 1)[0].count(b"connection: close"), 1)
+        self.assertTrue(got.endswith(b"abc"))
+
+    def test_nagle_is_off_and_many_gets_are_fast(self):
+        c = self.conn()
+        start = time.monotonic()
+        for _ in range(100):
+            self.request(c, "GET", "/assets/a.js").read()
+        elapsed = time.monotonic() - start
+        c.close()
+        self.assertTrue(self.accepted and all(self.accepted), self.accepted)
+        self.assertLess(elapsed, 2.0)
 
 
 class RestartTest(unittest.TestCase):

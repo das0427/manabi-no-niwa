@@ -8,6 +8,7 @@ import {
   deletePackFiles,
   downloadPackFiles,
   downloadPackList,
+  fetchCacheMode,
   getPackError,
   packCacheName,
   packFileUrl,
@@ -163,6 +164,21 @@ describe('取得・状態・削除', () => {
     expect(seen.at(-1)).toMatchObject({ doneFiles: 2, totalFiles: 2, doneBytes: 2, totalBytes: 2 });
     const fileReqs = requests.filter((q) => !q.url.endsWith('packs.json'));
     expect(fileReqs.every((q) => q.header === '1' && q.cache === 'no-store')).toBe(true);
+  });
+
+  it('取得の cache: assets/ の下は reload、それ以外は no-store', async () => {
+    expect(fetchCacheMode('assets/packs/g1.js')).toBe('reload');
+    expect(fetchCacheMode('assets/pack-runtime.js')).toBe('reload');
+    expect(fetchCacheMode('audio/a.mp3')).toBe('no-store');
+    expect(fetchCacheMode('a')).toBe('no-store');
+    serve(
+      { 'g1-math': { files: ['assets/packs/x.js', 'audio/y.mp3'], bytes: 2, hash: 'h' } },
+      { 'assets/packs/x.js': 'X', 'audio/y.mp3': 'Y' },
+    );
+    await downloadPackFiles('g1-math', () => undefined).catch(() => undefined);
+    const byPath = Object.fromEntries(requests.map((q) => [new URL(q.url).pathname, q.cache]));
+    expect(byPath['/assets/packs/x.js']).toBe('reload');
+    expect(byPath['/audio/y.mp3']).toBe('no-store');
   });
 
   describe('進み具合の知らせの間引き', () => {

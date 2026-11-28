@@ -312,6 +312,17 @@ function classify(error: unknown): PackDownloadFailure {
   return 'error';
 }
 
+/**
+ * 取得のときの HTTP キャッシュの扱い（src/sw/sw.ts の fetchCacheMode と同じ規則）。
+ *  - assets/ の下: 'reload'。serve.py は /assets/ を immutable・1 年で返し、assets/packs/ は
+ *    版が変わっても名前が同じ。'no-store' だと HTTP キャッシュの古いものが残るので、
+ *    最新を取り、HTTP キャッシュも書き直す。
+ *  - それ以外: 'no-store'。HTTP キャッシュに書かない（Cache Storage にだけ置く）。
+ */
+export function fetchCacheMode(path: string): 'reload' | 'no-store' {
+  return path.startsWith('assets/') ? 'reload' : 'no-store';
+}
+
 async function fetchFile(
   packId: string,
   path: string,
@@ -322,8 +333,7 @@ async function fetchFile(
     try {
       res = await fetch(
         new Request(packFileUrl(path), {
-          // HTTP キャッシュの古いものは使わず、HTTP キャッシュにも書かない（Cache Storage にだけ置く）
-          cache: 'no-store',
+          cache: fetchCacheMode(path),
           headers: { [PACK_DOWNLOAD_HEADER]: '1' },
         }),
       );

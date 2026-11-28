@@ -17,6 +17,8 @@ import {
   downloadPackList,
   getPackProgress,
   getPacksSeq,
+  getPacksStatusSeq,
+  isPackFinished,
   subscribePacks,
   type PackDownloadFailure,
   type PackStatus,
@@ -102,7 +104,9 @@ export function summarizeSetup(
     if (p) downloading = true;
     const bytes = p?.totalBytes || s?.bytes || 0;
     total += bytes;
-    done += missingSet.has(id) ? (p?.doneBytes ?? 0) : bytes;
+    // 取得を終えたパックは、状態を読み直すまで（まだ missing に残っていても）済んだ分として数える
+    const finished = !p && isPackFinished(id);
+    done += missingSet.has(id) && !finished ? (p?.doneBytes ?? 0) : bytes;
   }
   // 状態を読み終える前（statuses が null）は失敗扱いにしない
   const unavailable = (statuses === null ? [] : missing)
@@ -166,7 +170,9 @@ function getNetDown(): boolean {
  */
 export function usePackSetup(packIds: readonly string[]): SetupState & { retry: () => void } {
   const off = useOfflineState();
-  const seq = useSyncExternalStore(subscribePacks, getPacksSeq, getPacksSeq);
+  // 画面は進み具合のたびに描き直す。状態の読み直しは、状態が変わりうるとき（statusSeq）だけ行う
+  useSyncExternalStore(subscribePacks, getPacksSeq, getPacksSeq);
+  const statusSeq = useSyncExternalStore(subscribePacks, getPacksStatusSeq, getPacksStatusSeq);
   const netDown = useSyncExternalStore(subscribeNet, getNetDown, () => false);
   const key = packIds.join(',');
   const [read, setRead] = useState<{ key: string; statuses: PackStatus[] } | null>(null);
@@ -178,17 +184,14 @@ export function usePackSetup(packIds: readonly string[]): SetupState & { retry: 
   useEffect(() => {
     if (!coreReady || key === '') return;
     let alive = true;
-    const timer = setTimeout(() => {
-      void computePackStatuses(key.split(',')).then((s) => {
-        if (alive) setRead({ key, statuses: s });
-      });
-    }, 150);
+    void computePackStatuses(key.split(',')).then((s) => {
+      if (alive) setRead({ key, statuses: s });
+    });
     return () => {
       alive = false;
-      clearTimeout(timer);
     };
     // attempt: 取り直しのときは状態も読み直す（packs.json を読めなかった 'unavailable' のままにしない）
-  }, [coreReady, key, seq, attempt]);
+  }, [coreReady, key, statusSeq, attempt]);
 
   useEffect(() => {
     if (!coreReady || key === '') return;

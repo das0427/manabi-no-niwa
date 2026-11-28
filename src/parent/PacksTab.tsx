@@ -3,7 +3,13 @@
  * 削除は教材（キャッシュ）だけで、学習の記録は消さない。取得は画面を離れても続く。
  */
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { getPackError, getPackProgress, getPacksSeq, subscribePacks } from '../core/offline/packs';
+import {
+  getPackError,
+  getPackProgress,
+  getPacksSeq,
+  getPacksStatusSeq,
+  subscribePacks,
+} from '../core/offline/packs';
 import type { PackDownloadFailure } from '../core/offline/packs';
 import {
   deletePack,
@@ -76,8 +82,14 @@ const FAILURE_TEXT: Record<PackDownloadFailure, string> = {
   error: '取得に失敗しました。もう一度お試しください。',
 };
 
+/** 画面を描き直す番号（進み具合のたびに増える） */
 function usePacksSeq(): number {
   return useSyncExternalStore(subscribePacks, getPacksSeq, getPacksSeq);
+}
+
+/** 状態の読み直しの番号（始まり・終わり・失敗・削除・整理のときだけ増える） */
+function usePacksStatusSeq(): number {
+  return useSyncExternalStore(subscribePacks, getPacksStatusSeq, getPacksStatusSeq);
 }
 
 function stateText(s: PackStatus): string {
@@ -98,29 +110,22 @@ function stateText(s: PackStatus): string {
 }
 
 export function PacksTab() {
-  const seq = usePacksSeq();
+  usePacksSeq();
+  const statusSeq = usePacksStatusSeq();
   const [statuses, setStatuses] = useState<PackStatus[] | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<PackStatus | null>(null);
   const [msg, setMsg] = useState('');
 
-  // 状態の読み直し（取得の進み具合のたびに読まないよう、少し待ってまとめる）
+  // 状態の読み直し（取得の進み具合では読まない。始まり・終わり・失敗・削除・整理のときだけ読む）
   useEffect(() => {
     let alive = true;
-    const timer = setTimeout(
-      () => {
-        void listPackStatus().then((s) => {
-          if (alive) setStatuses(s);
-        });
-      },
-      statuses === null ? 0 : 200,
-    );
+    void listPackStatus().then((s) => {
+      if (alive) setStatuses(s);
+    });
     return () => {
       alive = false;
-      clearTimeout(timer);
     };
-    // statuses は初回の判定だけに使う
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seq]);
+  }, [statusSeq]);
 
   const startDownload = (s: PackStatus): void => {
     setMsg('');

@@ -113,9 +113,14 @@ export function packFileUrl(path: string): string {
 
 const listeners = new Set<() => void>();
 let seq = 0;
+let statusSeq = 0;
+/** 取得を終えたパック。状態（computePackStatuses）を読み直すまで、取得済みの分として数える */
+const finished = new Set<string>();
 
-function emit(): void {
+/** 進み具合だけが変わったときは statusChanged を false にする（状態の読み直しを促さない） */
+function emit(statusChanged = true): void {
   seq++;
+  if (statusChanged) statusSeq++;
   for (const cb of [...listeners]) {
     try {
       cb();
@@ -136,6 +141,19 @@ export function subscribePacks(cb: () => void): () => void {
 /** 変化のたびに増える番号（useSyncExternalStore 用） */
 export function getPacksSeq(): number {
   return seq;
+}
+
+/**
+ * パックの状態が変わりうるときだけ増える番号。取得の始まり・終わり・失敗、削除、整理で増え、
+ * 取得中の進み具合では増えない。状態の読み直し（computePackStatuses）はこの番号で行う。
+ */
+export function getPacksStatusSeq(): number {
+  return statusSeq;
+}
+
+/** 取得を終えたが、状態をまだ読み直していないかもしれないパックか */
+export function isPackFinished(packId: string): boolean {
+  return finished.has(packId);
 }
 
 // ---------------------------------------------------------------- packs.json
@@ -372,8 +390,8 @@ export function getPackError(packId: string): PackDownloadFailure | null {
 /** 取得の進み具合の知らせの間隔（ms）。SW の PROGRESS_INTERVAL_MS と同じ考え方で間引く */
 export const PROGRESS_INTERVAL_MS = 150;
 
-/** 時刻（試験で差し替える） */
-let now: () => number = () => Date.now();
+/** 単調に進む時計（端末の時計合わせで戻らない。試験で差し替える） */
+let now: () => number = () => performance.now();
 
 async function doDownload(
   packId: string,
@@ -396,15 +414,27 @@ async function doDownload(
   // 終わり・失敗は flush で必ずすぐ知らせる（最後の数を落とさない）
   let lastReport = now(); // 始まりの知らせは downloadPackFiles が出した直後
   let dirty = false; // まだ知らせていない進みがある
+  let timer: ReturnType<typeof setTimeout> | null = null; // 間引いた残りを時間で知らせる
+  const stopTimer = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
   const flush = () => {
+    stopTimer();
     dirty = false;
     lastReport = now();
     onProgress({ ...progress });
-    emit();
+    emit(false);
   };
   const report = () => {
     dirty = true;
     if (now() - lastReport >= PROGRESS_INTERVAL_MS) flush();
+    else if (timer === null) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (dirty) flush();
+      }, PROGRESS_INTERVAL_MS);
+    }
   };
   const worker = async (): Promise<void> => {
     while (failure === null) {
@@ -437,6 +467,7 @@ async function doDownload(
       Array.from({ length: Math.min(CONCURRENCY, Math.max(1, entry.files.length)) }, worker),
     );
     if (dirty) flush(); // 間引いた最後の分（そろった数）を知らせる
+    stopTimer();
     if (failure !== null) {
       throw failure instanceof PackDownloadError
         ? failure
@@ -448,6 +479,7 @@ async function doDownload(
     // 計算できない環境（crypto.subtle が無い）では照合を省く
     if (got !== null && got !== entry.hash) throw new PackDownloadError(packId, 'mismatch');
   } catch (e) {
+    stopTimer();
     // 作りかけの新しいキャッシュだけを消す（旧パックのキャッシュは残す）
     await caches.delete(name).catch(() => undefined);
     throw e;
@@ -483,6 +515,7 @@ export function downloadPackFiles(
     doneBytes: 0,
     totalBytes: 0,
   };
+  finished.delete(packId);
   const promise = (async () => {
     if (!hasCaches()) throw new PackDownloadError(packId, 'unsupported');
     const index = await getPackIndex();
@@ -496,12 +529,13 @@ export function downloadPackFiles(
     progress.totalFiles = entry.files.length;
     progress.totalBytes = entry.bytes;
     onProgress({ ...progress });
-    emit();
+    emit(false);
     await doDownload(packId, entry, progress, onProgress);
   })();
   const tracked = promise.then(
     () => {
       lastErrors.delete(packId);
+      finished.add(packId);
     },
     (e: unknown) => {
       lastErrors.set(packId, e instanceof PackDownloadError ? e.reason : 'error');
@@ -546,6 +580,7 @@ export async function deletePackFiles(packId: string): Promise<void> {
   }
   await deletePackMeta(packId);
   lastErrors.delete(packId);
+  finished.delete(packId);
   emit();
 }
 
@@ -595,9 +630,11 @@ export const __testing = {
     indexPromise = null;
     inflight.clear();
     lastErrors.clear();
+    finished.clear();
     listeners.clear();
     seq = 0;
-    now = () => Date.now();
+    statusSeq = 0;
+    now = () => performance.now();
   },
   /** 進み具合の間引きに使う時刻を差し替える */
   setNow(fn: () => number): void {

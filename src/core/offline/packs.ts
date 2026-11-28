@@ -359,6 +359,12 @@ export function getPackError(packId: string): PackDownloadFailure | null {
   return lastErrors.get(packId) ?? null;
 }
 
+/** 取得の進み具合の知らせの間隔（ms）。SW の PROGRESS_INTERVAL_MS と同じ考え方で間引く */
+export const PROGRESS_INTERVAL_MS = 150;
+
+/** 時刻（試験で差し替える） */
+let now: () => number = () => Date.now();
+
 async function doDownload(
   packId: string,
   entry: PackIndexEntry,
@@ -376,9 +382,19 @@ async function doDownload(
   const hashes = new Map<string, string | null>();
   let next = 0;
   let failure: unknown = null;
-  const report = () => {
+  // 1ファイルごとに画面を描き直さないよう、知らせは 150ms に1回までにまとめる。
+  // 終わり・失敗は flush で必ずすぐ知らせる（最後の数を落とさない）
+  let lastReport = now(); // 始まりの知らせは downloadPackFiles が出した直後
+  let dirty = false; // まだ知らせていない進みがある
+  const flush = () => {
+    dirty = false;
+    lastReport = now();
     onProgress({ ...progress });
     emit();
+  };
+  const report = () => {
+    dirty = true;
+    if (now() - lastReport >= PROGRESS_INTERVAL_MS) flush();
   };
   const worker = async (): Promise<void> => {
     while (failure === null) {
@@ -402,6 +418,7 @@ async function doDownload(
         report();
       } catch (e) {
         failure = e ?? new Error('unknown');
+        flush();
       }
     }
   };
@@ -409,6 +426,7 @@ async function doDownload(
     await Promise.all(
       Array.from({ length: Math.min(CONCURRENCY, Math.max(1, entry.files.length)) }, worker),
     );
+    if (dirty) flush(); // 間引いた最後の分（そろった数）を知らせる
     if (failure !== null) {
       throw failure instanceof PackDownloadError
         ? failure
@@ -569,5 +587,10 @@ export const __testing = {
     lastErrors.clear();
     listeners.clear();
     seq = 0;
+    now = () => Date.now();
+  },
+  /** 進み具合の間引きに使う時刻を差し替える */
+  setNow(fn: () => number): void {
+    now = fn;
   },
 };

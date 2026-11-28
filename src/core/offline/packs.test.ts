@@ -14,6 +14,7 @@ import {
   parsePackCacheName,
   readAllPackMeta,
   reconcilePacks,
+  subscribePacks,
   PackDownloadError,
   type PackIndex,
   type PackProgress,
@@ -162,6 +163,61 @@ describe('取得・状態・削除', () => {
     expect(seen.at(-1)).toMatchObject({ doneFiles: 2, totalFiles: 2, doneBytes: 2, totalBytes: 2 });
     const fileReqs = requests.filter((q) => !q.url.endsWith('packs.json'));
     expect(fileReqs.every((q) => q.header === '1' && q.cache === 'no-store')).toBe(true);
+  });
+
+  describe('進み具合の知らせの間引き', () => {
+    const MANY = Array.from({ length: 40 }, (_, i) => `f${i}`);
+    async function serveMany(corrupt?: string): Promise<void> {
+      const files: Record<string, string | null> = {};
+      for (const f of MANY) files[f] = 'x';
+      const sha = async (s: string) =>
+        [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+      const real = (await computePackHash(
+        await Promise.all(MANY.map(async (path) => ({ path, hash: await sha('x') }))),
+      ))!;
+      if (corrupt) files[corrupt] = null;
+      serve({ 'g1-math': { files: MANY, bytes: MANY.length, hash: real } }, files);
+    }
+
+    it('短い間に多くのファイルを取っても、知らせは間引かれる。最後は全件', async () => {
+      await serveMany();
+      __testing.setNow(() => 1000); // 時刻は進まない（全部 150ms 以内）
+      const seen: PackProgress[] = [];
+      let emits = 0;
+      const unsub = subscribePacks(() => emits++);
+      await downloadPackFiles('g1-math', (p) => seen.push(p));
+      unsub();
+      // 始まり（0件）と終わり（全件）だけ。40 回は知らせない
+      expect(seen.map((p) => p.doneFiles)).toEqual([0, 40]);
+      expect(emits).toBeLessThan(MANY.length);
+      expect(seen.at(-1)).toMatchObject({ doneFiles: 40, totalFiles: 40, doneBytes: 40 });
+    });
+
+    it('150ms たつごとには知らせる', async () => {
+      await serveMany();
+      let t = 0;
+      __testing.setNow(() => (t += 100)); // 呼ぶたびに 100ms 進む
+      const seen: PackProgress[] = [];
+      await downloadPackFiles('g1-math', (p) => seen.push(p));
+      expect(seen.length).toBeGreaterThan(2);
+      expect(seen.length).toBeLessThan(MANY.length);
+      expect(seen.at(-1)?.doneFiles).toBe(40);
+    });
+
+    it('失敗したときは間引かずにすぐ知らせる', async () => {
+      await serveMany('f20');
+      __testing.setNow(() => 1000);
+      const seen: PackProgress[] = [];
+      await expect(downloadPackFiles('g1-math', (p) => seen.push(p))).rejects.toMatchObject({
+        reason: 'not-found',
+      });
+      // 始まり + 失敗の知らせ（+ 終わりの取りこぼし分）。全件にはならない
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+      expect(seen.length).toBeLessThan(MANY.length);
+      expect(seen.at(-1)!.doneFiles).toBeLessThan(40);
+    });
   });
 
   it('取得済みなら取り直さない', async () => {

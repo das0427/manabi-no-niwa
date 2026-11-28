@@ -114,8 +114,8 @@ async function fetchToCache(cache: Cache, path: string): Promise<void> {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt++) {
     try {
-      // HTTP キャッシュに古いものが残っていても使わない
-      const response = await fetch(new Request(url, { cache: 'reload' }));
+      // HTTP キャッシュの古いものは使わず、HTTP キャッシュにも書かない（Cache Storage にだけ置く）
+      const response = await fetch(new Request(url, { cache: 'no-store' }));
       if (!response.ok) throw new Error(`HTTP ${response.status}: ${path}`);
       await cache.put(url, response);
       return;

@@ -322,7 +322,8 @@ async function fetchFile(
     try {
       res = await fetch(
         new Request(packFileUrl(path), {
-          cache: 'reload',
+          // HTTP キャッシュの古いものは使わず、HTTP キャッシュにも書かない（Cache Storage にだけ置く）
+          cache: 'no-store',
           headers: { [PACK_DOWNLOAD_HEADER]: '1' },
         }),
       );

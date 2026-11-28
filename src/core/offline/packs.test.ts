@@ -161,7 +161,7 @@ describe('取得・状態・削除', () => {
     expect((await computePackStatuses([]))[0]?.state).toBe('ready');
     expect(seen.at(-1)).toMatchObject({ doneFiles: 2, totalFiles: 2, doneBytes: 2, totalBytes: 2 });
     const fileReqs = requests.filter((q) => !q.url.endsWith('packs.json'));
-    expect(fileReqs.every((q) => q.header === '1' && q.cache === 'reload')).toBe(true);
+    expect(fileReqs.every((q) => q.header === '1' && q.cache === 'no-store')).toBe(true);
   });
 
   it('取得済みなら取り直さない', async () => {

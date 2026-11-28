@@ -35,6 +35,9 @@ export interface AudioParamLike {
 }
 export interface AudioBufferLike {
   duration: number;
+  /** 1 チャンネルあたりのサンプル数（持っているバイト数の見積もりに使う） */
+  length: number;
+  numberOfChannels: number;
 }
 export interface GainNodeLike {
   gain: AudioParamLike;
@@ -119,9 +122,35 @@ const JA_LANG = /^ja(?:[-_]|$)/i;
 /** 声の一覧がまだ空のとき、届くのを待つ長さ（ミリ秒）。1 回だけ待つ（声の無い環境で毎回待たない） */
 const VOICES_WAIT_MS = 1000;
 
+/**
+ * デコード済みの音声（float32）を持っていてよい合計バイト数。超えたら、使っていない古いものから外す。
+ * 1 本は 2 秒・48kHz・1ch で約 384KB なので、80 本ほど持てる。
+ */
+export const DECODED_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+/** 取得・デコードに失敗した印（null）を覚えておく時間（ミリ秒）。過ぎたら次に鳴らすとき取り直す */
+export const FAILURE_TTL_MS = 30_000;
+
+/** 試験用の口（__ で始まる）を足した音声エンジン */
+export interface AudioEngine extends AudioApi {
+  /** 試験用: いま持っているデコード済み音声のバイト数と項目数 */
+  __cacheStats(): { bytes: number; items: number };
+}
+
 const noop = () => {};
 
-export function createAudioEngine(deps: AudioDeps): AudioApi {
+function bufferBytes(b: AudioBufferLike): number {
+  return b.length * b.numberOfChannels * 4;
+}
+
+interface CacheEntry {
+  promise: Promise<AudioBufferLike | null>;
+  /** デコードが済んだ音声のバイト数（読み込み中・失敗は 0） */
+  bytes: number;
+  /** 失敗が分かった時刻（失敗していなければ null） */
+  failedAt: number | null;
+}
+
+export function createAudioEngine(deps: AudioDeps): AudioEngine {
   let ctx: AudioContextLike | null = null;
   let voiceGain: GainNodeLike | null = null;
   let volume = 1;
@@ -159,24 +188,61 @@ export function createAudioEngine(deps: AudioDeps): AudioApi {
   }
 
   // ---- 読み込み ----
-  const buffers = new Map<string, Promise<AudioBufferLike | null>>();
+  // Map の並びを使った LRU（先頭が最も古い。使うたびに末尾へ移す）。
+  // アプリの共通の声（app.*）も特別扱いしない: よく鳴るので LRU で残りやすく、外れても
+  // 取り直しは Service Worker のキャッシュから速く済む。固定すると上限を守れなくなる。
+  const buffers = new Map<string, CacheEntry>();
+  let cachedBytes = 0;
+  /** いちばん新しい play の声のキー。鳴っている最中・直前に鳴らしたものとして外さない */
+  let recentKeys: ReadonlySet<string> = new Set();
+
+  function evict(): void {
+    const now = Date.now();
+    for (const [k, e] of buffers) {
+      if (e.failedAt !== null && now - e.failedAt >= FAILURE_TTL_MS) buffers.delete(k);
+    }
+    for (const [k, e] of buffers) {
+      if (cachedBytes <= DECODED_CACHE_MAX_BYTES) break;
+      if (e.bytes === 0 || recentKeys.has(k)) continue;
+      buffers.delete(k);
+      cachedBytes -= e.bytes;
+    }
+  }
 
   function getBuffer(key: string): Promise<AudioBufferLike | null> {
     const hit = buffers.get(key);
-    if (hit) return hit;
+    if (hit) {
+      if (hit.failedAt === null || Date.now() - hit.failedAt < FAILURE_TTL_MS) {
+        buffers.delete(key);
+        buffers.set(key, hit); // 使った順を更新
+        return hit.promise;
+      }
+      buffers.delete(key); // 失敗を忘れて取り直す
+    }
     const c = ctx;
     if (!c) return Promise.resolve(null);
     const url = `${deps.baseUrl}audio/${key}.mp3`;
-    const p = (async () => {
+    const entry: CacheEntry = { promise: Promise.resolve(null), bytes: 0, failedAt: null };
+    entry.promise = (async () => {
+      let buf: AudioBufferLike | null;
       try {
-        const bytes = await deps.fetchBytes(url);
-        return await c.decodeAudioData(bytes);
+        buf = await c.decodeAudioData(await deps.fetchBytes(url));
       } catch {
-        return null;
+        buf = null;
       }
+      if (buffers.get(key) === entry) {
+        if (buf) {
+          entry.bytes = bufferBytes(buf);
+          cachedBytes += entry.bytes;
+          evict();
+        } else {
+          entry.failedAt = Date.now();
+        }
+      }
+      return buf;
     })();
-    buffers.set(key, p);
-    return p;
+    buffers.set(key, entry);
+    return entry.promise;
   }
 
   // ---- 待ち（キャンセル可能な1ステップ）----
@@ -396,6 +462,7 @@ export function createAudioEngine(deps: AudioDeps): AudioApi {
       }
     }
     const myGen = gen;
+    recentKeys = new Set(keys);
     patch({ speaking: true, currentKeys: keys });
     for (const k of keys) void getBuffer(k);
     return new Promise<'done' | 'stopped'>((resolve) => {
@@ -492,7 +559,14 @@ export function createAudioEngine(deps: AudioDeps): AudioApi {
     await Promise.all(keys.map((k) => getBuffer(k)));
   }
 
+  function __cacheStats(): { bytes: number; items: number } {
+    let items = 0;
+    for (const e of buffers.values()) if (e.bytes > 0) items++;
+    return { bytes: cachedBytes, items };
+  }
+
   return {
+    __cacheStats,
     unlock,
     play,
     stop,

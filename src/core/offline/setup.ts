@@ -62,7 +62,7 @@ const BASE = {
 } satisfies Omit<SetupState, 'stage'>;
 
 /**
- * コアの状態とパックの状態から、準備の段階をまとめる（純関数。取得中の進み具合は packs.ts から読む）。
+ * コアの状態とパックの状態から、準備の段階をまとめる（純関数。取得中の進み具合と、取得を終えたパックかどうか（isPackFinished）は packs.ts から読む）。
  * planned はこの回に取得すると決めたパック。渡すと、取得し終えたパックの分も進み具合に数える
  * （1つ終わるたびに割合が戻らないように）。
  * netDown はネットワークにつながっていない（navigator.onLine === false）。packs.json を読めない理由を
@@ -104,7 +104,8 @@ export function summarizeSetup(
     if (p) downloading = true;
     const bytes = p?.totalBytes || s?.bytes || 0;
     total += bytes;
-    // 取得を終えたパックは、状態を読み直すまで（まだ missing に残っていても）済んだ分として数える
+    // 取得を終えたパックは、状態を読み直すまで（まだ missing に残っていても）済んだ分として数える。
+    // 失敗して途中で終わったパックは p も finished も無く 0 と数える（作りかけのキャッシュは消すので、実際に済んだ分が無いのと同じ）
     const finished = !p && isPackFinished(id);
     done += missingSet.has(id) && !finished ? (p?.doneBytes ?? 0) : bytes;
   }

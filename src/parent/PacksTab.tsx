@@ -7,6 +7,7 @@ import {
   getPackError,
   getPackProgress,
   getPacksSeq,
+  isPackFinished,
   getPacksStatusSeq,
   subscribePacks,
 } from '../core/offline/packs';
@@ -290,14 +291,23 @@ function PackRow({
   const progress = getPackProgress(s.packId);
   const error = getPackError(s.packId);
   const label = packLabel(s.packId);
+  // 取得を終えて、状態の読み直しがまだのあいだは、取得済みとして扱う（古い状態のボタンを出さない）
+  const justFinished = !progress && isPackFinished(s.packId);
+  const view: PackStatus = justFinished ? { ...s, state: 'ready', downloaded: null } : s;
+  const state = view.state;
   return (
-    <tr data-testid={`pack-row-${s.packId}`} data-state={progress ? 'downloading' : s.state}>
+    <tr data-testid={`pack-row-${s.packId}`} data-state={progress ? 'downloading' : state}>
       <td>{label}</td>
       <td>{s.bytes > 0 ? formatBytes(s.bytes) : '—'}</td>
       <td>
         {progress ? (
           <span data-testid={`pack-progress-${s.packId}`}>
-            取得中 {Math.round((progress.doneBytes / Math.max(1, progress.totalBytes)) * 100)}%
+            取得中{' '}
+            {Math.min(
+              99,
+              Math.floor((progress.doneBytes / Math.max(1, progress.totalBytes)) * 100),
+            )}
+            %
             <progress
               value={progress.doneBytes}
               max={Math.max(1, progress.totalBytes)}
@@ -305,7 +315,7 @@ function PackRow({
             />
           </span>
         ) : (
-          <span data-testid={`pack-state-${s.packId}`}>{stateText(s)}</span>
+          <span data-testid={`pack-state-${s.packId}`}>{stateText(view)}</span>
         )}
         {error && !progress ? (
           <span className="p-error" role="alert" data-testid={`pack-error-${s.packId}`}>
@@ -316,17 +326,17 @@ function PackRow({
       </td>
       <td>
         <div className="p-row">
-          {s.state === 'not-downloaded' || s.state === 'outdated' ? (
+          {state === 'not-downloaded' || state === 'outdated' ? (
             <button
               type="button"
               disabled={progress !== null}
               onClick={onDownload}
               data-testid={`pack-download-${s.packId}`}
             >
-              {s.state === 'outdated' ? '取得し直す' : '取得する'}
+              {state === 'outdated' ? '取得し直す' : '取得する'}
             </button>
           ) : null}
-          {s.state === 'ready' || s.state === 'outdated' ? (
+          {state === 'ready' || state === 'outdated' ? (
             <button
               type="button"
               className="p-danger"

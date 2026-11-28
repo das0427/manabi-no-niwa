@@ -190,7 +190,7 @@ describe('取得・状態・削除', () => {
     expect(byPath['/audio/y.mp3']).toBe('no-store');
   });
 
-  describe('進み具合の知らせの間引き', () => {
+  describe('進み具合の知らせをまとめる', () => {
     const MANY = Array.from({ length: 40 }, (_, i) => `f${i}`);
     async function serveMany(corrupt?: string, names: readonly string[] = MANY): Promise<void> {
       const files: Record<string, string | null> = {};
@@ -237,9 +237,10 @@ describe('取得・状態・削除', () => {
       };
     }
 
-    it('短い間に多くのファイルを取っても、知らせは間引かれる。最後は全件', async () => {
+    it('短い間に多くのファイルを取っても、知らせはまとめられる。最後は全件', async () => {
       await serveMany();
       __testing.setNow(() => 1000); // 時刻は進まない（全部 150ms 以内）
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); // 実時間の timer で知らせが増えない
       const seen: PackProgress[] = [];
       let emits = 0;
       const unsub = subscribePacks(() => emits++);
@@ -300,7 +301,7 @@ describe('取得・状態・削除', () => {
       expect(await notifiedAfter(PROGRESS_INTERVAL_MS)).toBe(2); // 始まりと 1 件目
     });
 
-    it('間引いているあいだに残りがあれば、150ms 後に知らせる。終わると timer は残らない', async () => {
+    it('まとめているあいだに残りがあれば、150ms 後に知らせる。終わると timer は残らない', async () => {
       const t = { v: 1000 };
       const g = await startGated(t);
       t.v += PROGRESS_INTERVAL_MS - 1; // 間引かれる
@@ -336,6 +337,26 @@ describe('取得・状態・削除', () => {
     await downloadPackFiles('g1-math');
     expect(requests.filter((q) => !q.url.endsWith('packs.json'))).toEqual([]);
   });
+
+  it.each([
+    ['QuotaExceededError', 'quota'],
+    ['UnknownError', 'error'],
+  ] as const)(
+    '取得の記録を書けない（%s）ときは %s で失敗し、作りかけを残さない',
+    async (name, reason) => {
+      const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(() => {
+        throw new DOMException('書けない', name);
+      });
+      try {
+        await expect(downloadPackFiles('g1-math')).rejects.toMatchObject({ reason });
+      } finally {
+        put.mockRestore();
+      }
+      expect(getPackError('g1-math')).toBe(reason);
+      expect(isPackFinished('g1-math')).toBe(false);
+      expect([...fakeCaches.store.keys()]).toEqual([]);
+    },
+  );
 
   it('内容が packs.json の hash と合わなければ mismatch で失敗し、作りかけを残さない', async () => {
     serve(INDEX_V1, { a: 'A', b: 'X' });

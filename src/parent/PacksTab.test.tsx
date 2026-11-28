@@ -7,10 +7,42 @@ const mocks = vi.hoisted(() => ({
   deletePack: vi.fn(async () => undefined),
   downloadPack: vi.fn(async () => undefined),
   redownloadOutdated: vi.fn(async () => []),
+  listPackStatus: vi.fn(),
+  /** 取得の状態（packs.ts の代わり）。notify で購読者に知らせる */
+  net: {
+    seq: 0,
+    statusSeq: 0,
+    progress: new Map<string, unknown>(),
+    finished: new Set<string>(),
+    listeners: new Set<() => void>(),
+  },
 }));
 
+vi.mock('../core/offline/packs', () => ({
+  subscribePacks: (cb: () => void) => {
+    mocks.net.listeners.add(cb);
+    return () => {
+      mocks.net.listeners.delete(cb);
+    };
+  },
+  getPacksSeq: () => mocks.net.seq,
+  getPacksStatusSeq: () => mocks.net.statusSeq,
+  getPackProgress: (id: string) => mocks.net.progress.get(id) ?? null,
+  getPackError: () => null,
+  isPackFinished: (id: string) => mocks.net.finished.has(id),
+}));
+
+function notify(statusChanged: boolean): void {
+  mocks.net.seq++;
+  if (statusChanged) mocks.net.statusSeq++;
+  for (const cb of [...mocks.net.listeners]) cb();
+}
+
 vi.mock('../packs/loader', () => ({
-  listPackStatus: async () => mocks.statuses,
+  listPackStatus: async () => {
+    mocks.listPackStatus();
+    return mocks.statuses;
+  },
   deletePack: mocks.deletePack,
   downloadPack: mocks.downloadPack,
   redownloadOutdated: mocks.redownloadOutdated,
@@ -34,6 +66,9 @@ beforeEach(() => {
   mocks.deletePack.mockClear();
   mocks.downloadPack.mockClear();
   mocks.redownloadOutdated.mockClear();
+  mocks.listPackStatus.mockClear();
+  mocks.net.progress.clear();
+  mocks.net.finished.clear();
 });
 afterEach(cleanup);
 
@@ -85,6 +120,30 @@ describe('PacksTab（きょうざい）', () => {
     });
     expect(mocks.deletePack).toHaveBeenCalledWith('g1-math');
     expect(screen.getByTestId('packs-message').textContent).toContain('学習の記録は残っています');
+  });
+
+  it('進み具合だけの知らせでは状態を読み直さず、始まり・終わりでは読み直す。終わった行は取得済み', async () => {
+    await renderTab([st('g1-math', 'not-downloaded')]);
+    expect(mocks.listPackStatus).toHaveBeenCalledTimes(1);
+    // 始まり
+    mocks.net.progress.set('g1-math', { packId: 'g1-math', doneBytes: 0, totalBytes: 1000 });
+    await act(async () => notify(true));
+    expect(mocks.listPackStatus).toHaveBeenCalledTimes(2);
+    // 進み具合だけ。99.9% でも 100% とは出さない
+    mocks.net.progress.set('g1-math', { packId: 'g1-math', doneBytes: 999, totalBytes: 1000 });
+    await act(async () => notify(false));
+    expect(mocks.listPackStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('pack-progress-g1-math').textContent).toContain('99%');
+    // 終わり（読み直しは済む前）。古い状態に戻らず、取得のボタンも出さない
+    mocks.net.progress.delete('g1-math');
+    mocks.net.finished.add('g1-math');
+    mocks.listPackStatus.mockImplementationOnce(() => {
+      expect(screen.queryByTestId('pack-download-g1-math')).toBeNull();
+    });
+    await act(async () => notify(true));
+    expect(mocks.listPackStatus).toHaveBeenCalledTimes(3);
+    expect(screen.queryByTestId('pack-download-g1-math')).toBeNull();
+    expect(screen.getByTestId('pack-state-g1-math').textContent).toBe('取得済み');
   });
 
   it('packLabel', () => {

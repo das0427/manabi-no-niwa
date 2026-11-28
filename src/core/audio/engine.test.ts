@@ -644,4 +644,18 @@ describe('audio engine: decoded audio cache (LRU)', () => {
     expect(ctx.log.length).toBe(before + 1);
     expect(engine.__cacheStats().items).toBe(1);
   });
+
+  it('measures the failure age with a monotonic clock, not the wall clock', async () => {
+    const missing = ['num.9'];
+    const { engine, fetched } = setup({ missing });
+    await engine.unlock();
+    await playKey(engine, 'num.9');
+    expect(fetched).toHaveLength(1);
+    missing.length = 0;
+    // 壁時計を1分戻しても（端末の時計合わせ）、単調な時計の経過は変わらない
+    vi.setSystemTime(Date.now() - 60_000);
+    await vi.advanceTimersByTimeAsync(FAILURE_TTL_MS);
+    await playKey(engine, 'num.9');
+    expect(fetched).toHaveLength(2);
+  });
 });

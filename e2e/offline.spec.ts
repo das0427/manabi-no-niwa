@@ -15,6 +15,7 @@ import {
   warmDist,
 } from './helpers/dist';
 import type { PreparedDist } from './helpers/dist';
+import { withPrecacheDiagnosis } from './helpers/precache-diagnose';
 import { getFreePort, startServe } from './helpers/serve';
 import type { ServeHandle } from './helpers/serve';
 
@@ -59,10 +60,12 @@ const safeState = async (page: Page): Promise<OfflineState | null> => {
 };
 
 const waitReady = async (page: Page, timeout = 30_000): Promise<void> => {
-  await page.waitForFunction(
-    () => (window as unknown as HarnessWindow).__mnwOffline?.getOfflineState().status === 'ready',
-    null,
-    { timeout },
+  await withPrecacheDiagnosis(page, () =>
+    page.waitForFunction(
+      () => (window as unknown as HarnessWindow).__mnwOffline?.getOfflineState().status === 'ready',
+      null,
+      { timeout },
+    ),
   );
 };
 

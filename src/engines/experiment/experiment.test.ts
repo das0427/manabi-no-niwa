@@ -16,6 +16,7 @@ import {
   circuitCurrent,
   diffFactors,
   initialCond,
+  motorSpin,
   pendulumPeriod,
   resultOf,
 } from './model';
@@ -327,5 +328,24 @@ describe('動き', () => {
   it('experiment.css に止まらない動き（infinite）がない', () => {
     const css = readFileSync('src/engines/experiment/experiment.css', 'utf-8');
     expect(css).not.toMatch(/infinite/);
+  });
+  it('動きを減らす設定でも止まる姿は +amp（fill-mode forwards を使わない）', () => {
+    const css = readFileSync('src/engines/experiment/experiment.css', 'utf-8');
+    const swing = /\.exp-swing \{[^}]*\}/.exec(css)?.[0] ?? '';
+    expect(swing).toContain('transform: rotate(var(--amp))');
+    expect(swing).not.toMatch(/animation-fill-mode/);
+  });
+  it('モーターは速いときも普通のときも回る時間がほぼ同じで、整数回転で止まる', () => {
+    const t = (c: number) => {
+      const m = motorSpin(c);
+      return parseFloat(m.animationDuration) * m.animationIterationCount;
+    };
+    expect(Number.isInteger(motorSpin(1).animationIterationCount)).toBe(true);
+    expect(Math.abs(t(1) - t(2))).toBeLessThan(0.3);
+  });
+  it('Apparatus の key に見せている条件が入っている', () => {
+    const src = readFileSync('src/engines/experiment/Apparatus.tsx', 'utf-8');
+    expect(src).toContain('key={`${run}:${amp}:${swing}`}');
+    expect(src).toContain('key={`${run}:${cur}:${rev}`}');
   });
 });

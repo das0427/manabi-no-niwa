@@ -314,8 +314,8 @@
   animation-name: exp-swing;
   animation-timing-function: ease-in-out;
   animation-direction: alternate;
-  animation-iteration-count: 6; /* 3往復で止め、はじめの姿で止まる */
-  animation-fill-mode: forwards;
+  animation-iteration-count: 6; /* 3往復して、元のスタイル（+amp）に戻って止まる */
+  transform: rotate(var(--amp));
 }
 @keyframes exp-swing {
   from {
@@ -393,8 +393,7 @@
 .exp-spin {
   animation-name: exp-spin;
   animation-timing-function: linear;
-  animation-iteration-count: 3; /* 3回転で止まる */
-  animation-fill-mode: forwards;
+  animation-iteration-count: 3; /* 回数は Apparatus が決める（model.ts の motorSpin）。止まる姿は 0° */
 }
 .exp-spin.is-rev {
   animation-direction: reverse;

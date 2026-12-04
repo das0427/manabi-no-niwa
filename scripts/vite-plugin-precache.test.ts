@@ -16,6 +16,7 @@ import {
   listDistFiles,
   precachePlugin,
   readAppVersion,
+  renderServiceWorker,
   transpileServiceWorker,
 } from './vite-plugin-precache.ts';
 
@@ -210,7 +211,66 @@ describe('computeVersion', () => {
   });
 });
 
+describe('renderServiceWorker（__MNW_HASHES__）', () => {
+  const files = ['a.js', 'audio/b.mp3'];
+  const hashLine = (code: string): string | undefined =>
+    /^const __MNW_HASHES__ = (.*);$/m.exec(code)?.[1];
+
+  it('__MNW_FILES__ の次の行に、16 桁を件数ぶん並べた文字列を 1 行で出す', () => {
+    const hashes = ['0123456789abcdef', 'fedcba9876543210'];
+    const code = renderServiceWorker('body();\n', 'v1', files, hashes);
+    const lines = code.split('\n');
+    expect(lines[2]).toBe(`const __MNW_FILES__ = ${JSON.stringify(files)};`);
+    expect(lines[3]).toBe(`const __MNW_HASHES__ = "${hashes.join('')}";`);
+    expect(lines[4]).toBe('body();');
+  });
+
+  it('hashes が無い・数が違う・16 桁の小文字16進でない値があるときは空の文字列', () => {
+    expect(hashLine(renderServiceWorker('x', 'v1', files))).toBe('""');
+    expect(hashLine(renderServiceWorker('x', 'v1', files, ['0123456789abcdef']))).toBe('""');
+    expect(
+      hashLine(
+        renderServiceWorker('x', 'v1', files, [
+          '0123456789abcdef',
+          '0123456789abcdef',
+          'aaaaaaaaaaaaaaaa',
+        ]),
+      ),
+    ).toBe('""');
+    for (const bad of [
+      '0123456789abcde',
+      '0123456789abcdeff',
+      '0123456789ABCDEF',
+      'ghijklmnopqrstuv',
+    ]) {
+      expect(hashLine(renderServiceWorker('x', 'v1', files, ['0123456789abcdef', bad]))).toBe('""');
+    }
+    expect(hashLine(renderServiceWorker('x', 'v1', [], []))).toBe('""');
+  });
+});
+
 describe('finalizeDist', () => {
+  it('sw.js の __MNW_HASHES__ は、一覧の順に各ファイルの sha256 の先頭 16 桁を並べたもの', async () => {
+    await finalizeDist(dir);
+    const sw = await readFile(path.join(dir, 'sw.js'), 'utf8');
+    const files = JSON.parse(/const __MNW_FILES__ = (\[.*\]);/.exec(sw)?.[1] ?? '[]') as string[];
+    const hashes = /const __MNW_HASHES__ = "([0-9a-f]*)";/.exec(sw)?.[1] ?? '';
+    expect(files).toEqual(['assets/app-abc.js', 'fonts/a.woff2', 'index.html']);
+    expect(hashes).toHaveLength(files.length * 16);
+    const want = [sha256('console.log(1)'), sha256('font'), sha256('<html></html>')]
+      .map((h) => h.slice(0, 16))
+      .join('');
+    expect(hashes).toBe(want);
+  });
+
+  it('hash は版ID の入力を増やさない（版ID は一覧とファイルの内容から決まる）', async () => {
+    const first = await finalizeDist(dir);
+    const swFirst = await readFile(path.join(dir, 'sw.js'), 'utf8');
+    const again = await finalizeDist(dir);
+    expect(again.version).toBe(first.version);
+    expect(await readFile(path.join(dir, 'sw.js'), 'utf8')).toBe(swFirst);
+  });
+
   it('sw.js と version.json を出力し、一覧に sw.js と .map を含めない', async () => {
     await put('assets/app-abc.js.map', '{}');
     const info = await finalizeDist(dir);

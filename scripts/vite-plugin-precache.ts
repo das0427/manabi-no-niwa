@@ -13,6 +13,8 @@ import type { Plugin, ResolvedConfig } from 'vite';
  * 「コア」と「小学生の教材パック」に分け、
  *  - dist/packs.json: { [packId]: { files, bytes, hash } }（パックごとの取得単位。コアに含める）
  *  - dist/sw.js: src/sw/sw.ts を変換し、先頭にコアの版IDとコアのファイル一覧を埋め込んだもの
+ *    （一覧の次の行に、各ファイルの内容の sha256 の先頭 16 桁を並べた __MNW_HASHES__ も埋め込む。SW が audio/ を前の版から写す照合に使う。
+ *    hash は版IDの入力ではない。entries から決まるので、版IDは変わらない）
  *  - dist/version.json: { version（SW の版ID）, fileCount, totalBytes, appVersion（package.json の版。ビルドのときだけ） }
  * を出力する。版ID はコアのファイル（packs.json を含む）だけから作り、パックのファイルの内容は含めない。
  * あわせて本番ビルドの index.html に CSP を入れる。
@@ -387,16 +389,25 @@ export function computeVersion(entries: readonly PrecacheEntry[], swTemplate: st
   return h.digest('hex').slice(0, 12);
 }
 
-/** 変換済みの SW 本体の先頭に、版IDと一覧を付ける */
+/**
+ * 変換済みの SW 本体の先頭に、版IDと一覧を付ける。
+ * hashes は files と同じ順の、各ファイルの内容の sha256 の先頭 16 桁。__MNW_FILES__ の次の行に、
+ * 16 桁を件数ぶん並べた 1 つの文字列として出す（SW の使い回しの照合用）。
+ * 件数が files と違う、または 16 桁の小文字16進でない値があるときは空の文字列にする（SW は使い回さず全件を取得する）。
+ * __MNW_FILES__ の行の形は変えない（release-lib の parsePrecacheLists と check-packs が 1 行を前提にしている）。
+ */
 export function renderServiceWorker(
   swTemplate: string,
   version: string,
   files: readonly string[],
+  hashes: readonly string[] = [],
 ): string {
+  const valid = hashes.length === files.length && hashes.every((h) => /^[0-9a-f]{16}$/.test(h));
   return (
     `/* manabi-no-niwa service worker / version ${version} (generated) */\n` +
     `const __MNW_VERSION__ = ${JSON.stringify(version)};\n` +
     `const __MNW_FILES__ = ${JSON.stringify(files)};\n` +
+    `const __MNW_HASHES__ = ${JSON.stringify(valid ? hashes.join('') : '')};\n` +
     swTemplate
   );
 }
@@ -501,6 +512,7 @@ export async function finalizeDist(
       swTemplate,
       version,
       entries.map((e) => e.path),
+      entries.map((e) => e.hash.slice(0, 16)),
     ),
     'utf8',
   );

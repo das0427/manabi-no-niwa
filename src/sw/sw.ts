@@ -4,10 +4,15 @@
  * ビルド時に scripts/vite-plugin-precache.ts が次の 2 つの定数を先頭に付けて dist/sw.js を作る:
  *   __MNW_VERSION__ : 版ID（dist の全ファイルの内容ハッシュ + このソースのハッシュ）
  *   __MNW_FILES__   : プリキャッシュするファイルの一覧（sw.js 自身と .map を除く。scope からの相対パス）
+ *   __MNW_HASHES__  : 一覧の各ファイルの内容の sha256 の先頭 16 桁を、一覧と同じ順に並べた 1 つの文字列（使い回しの照合用）
  * このファイルは import を持たない 1 ファイルとして変換される（型の import は除去される）。
  *
  * 方針（docs/architecture.md 7章）:
  *  - install: 版ごとのキャッシュ `mnw-<版ID>` に全件を取得。1 件でも失敗したら install 失敗（半端な版を使わない）
+ *    ただし audio/ の下は、直前に完成した版のキャッシュ（CACHE_NAME 以外。新しい順）に、sha256 が __MNW_HASHES__ と
+ *    合う同じファイルがあれば、配信から取らずにそのまま写す（写し元は読むだけ。開かない・消さない）。
+ *    写せない理由が何であっても（定数 REUSE_ENABLED が偽・hash が無い・crypto.subtle が無い・写し元が無い・合わない）、
+ *    そのファイルは今までどおり配信から取る。assets/ と index.html などは常に配信から取る
  *  - activate: 現在と「直前の版」以外の `mnw-*` を削除。clients.claim() は使わない
  *  - fetch: 同一オリジンの GET のみ。現在の版 → 直前の版 → ネットワーク。画面へのナビゲーションは、その URL を探す前に
  *    index.html を探し、あればそれを返す（照合は、URL にクエリ文字列（?…）があるときだけ ignoreSearch を付ける。
@@ -29,6 +34,7 @@ import type { ClientToSwMessage, PrecacheProgressMessage, VersionReplyMessage } 
 
 declare const __MNW_VERSION__: string;
 declare const __MNW_FILES__: readonly string[];
+declare const __MNW_HASHES__: string | undefined;
 
 // DOM ライブラリと WebWorker ライブラリは同時に使えないため、必要な分だけの型をここで定義する。
 interface SwExtendableEvent extends Event {
@@ -68,6 +74,12 @@ const sw = self as unknown as SwScope;
 
 const VERSION: string = __MNW_VERSION__;
 const FILES: readonly string[] = __MNW_FILES__;
+/** 使い回しの止める口。偽にすると、すべて配信から取る（戻すときは版の番号を上げて出す） */
+const REUSE_ENABLED = true;
+/** 使い回すファイルの範囲（scope からの相対パスの先頭）。assets/ は HTTP キャッシュの書き直しのため対象外 */
+const REUSE_PREFIX = 'audio/';
+/** __MNW_HASHES__ の 1 ファイルぶんの桁数 */
+const HASH_LENGTH = 16;
 const CACHE_PREFIX = 'mnw-';
 const CACHE_NAME = CACHE_PREFIX + VERSION;
 /** 教材パックのキャッシュ（`mnw-` で始まるが、コアのキャッシュではない） */
@@ -95,6 +107,10 @@ interface CacheMeta {
   installedAt: number;
   fileCount: number;
   pending?: boolean;
+  /** 完成のときだけ: 写したファイルの数・配信から取ったファイルの数・install にかかった時間（ミリ秒） */
+  reused?: number;
+  fetched?: number;
+  ms?: number;
 }
 
 function scopeUrl(path: string): string {
@@ -139,6 +155,70 @@ async function fetchToCache(cache: Cache, path: string): Promise<void> {
   throw lastError instanceof Error ? lastError : new Error(`取得に失敗: ${path}`);
 }
 
+/** __MNW_HASHES__ が一覧と合う形（長さが件数×16 の小文字16進）のときだけ値を返す。ほかは空 */
+function readHashes(): string {
+  const value = typeof __MNW_HASHES__ === 'string' ? __MNW_HASHES__ : '';
+  return value.length === FILES.length * HASH_LENGTH && /^[0-9a-f]*$/.test(value) ? value : '';
+}
+
+function canReuse(hashes: string): boolean {
+  return (
+    REUSE_ENABLED &&
+    hashes !== '' &&
+    typeof crypto !== 'undefined' &&
+    typeof crypto.subtle !== 'undefined'
+  );
+}
+
+async function sha256Head(body: ArrayBuffer): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', body));
+  let out = '';
+  for (let i = 0; i < HASH_LENGTH / 2; i++) out += (digest[i] ?? 0).toString(16).padStart(2, '0');
+  return out;
+}
+
+/** 写し元の候補: 自分以外の完成したコアのキャッシュ名（完成の新しい順）。読めないときは空 */
+async function listReuseSources(): Promise<string[]> {
+  try {
+    const found: { name: string; at: number }[] = [];
+    for (const name of await caches.keys()) {
+      if (!isCoreCacheName(name) || name === CACHE_NAME) continue;
+      const meta = await readMeta(name);
+      if (meta && !meta.pending) found.push({ name, at: meta.installedAt });
+    }
+    return found.sort((a, b) => b.at - a.at).map((f) => f.name);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 写し元から、sha256 の先頭 16 桁が want と同じファイルを探して cache に入れる。入れたら真。
+ * 応答は照合したものをそのまま入れる（本文の確認は clone の読み出しで行い、確認してから入れる）。
+ * ignoreSearch は付けない。例外・200 以外・不一致は次の写し元へ進み、全部外れたら偽（呼び手が配信から取る）。
+ */
+async function reuseOne(
+  cache: Cache,
+  path: string,
+  want: string,
+  sources: readonly string[],
+): Promise<boolean> {
+  const url = scopeUrl(path);
+  for (const cacheName of sources) {
+    try {
+      // caches.match + cacheName は、消えたキャッシュを空で作り直さない
+      const hit = await caches.match(url, { cacheName, ignoreVary: true });
+      if (!hit || hit.status !== 200) continue;
+      if ((await sha256Head(await hit.clone().arrayBuffer())) !== want) continue;
+      await cache.put(url, hit);
+      return true;
+    } catch {
+      // 次の写し元へ
+    }
+  }
+  return false;
+}
+
 function writeMeta(cache: Cache, meta: CacheMeta): Promise<void> {
   return cache.put(
     scopeUrl(META_PATH),
@@ -147,6 +227,7 @@ function writeMeta(cache: Cache, meta: CacheMeta): Promise<void> {
 }
 
 async function precacheAll(): Promise<void> {
+  const startedAt = Date.now();
   await caches.delete(CACHE_NAME);
   const cache = await caches.open(CACHE_NAME);
   const total = FILES.length;
@@ -157,8 +238,13 @@ async function precacheAll(): Promise<void> {
     fileCount: total,
     pending: true,
   });
+  // 写し元は、自分の作りかけの印を書いたあとで求める。写せないとき（hash が無いなど）は caches.keys も呼ばない
+  const hashes = readHashes();
+  const sources = canReuse(hashes) ? await listReuseSources() : [];
   let done = 0;
   let next = 0;
+  let reused = 0;
+  let fetched = 0;
   let failure: unknown = null;
   let lastPost = 0;
 
@@ -170,7 +256,17 @@ async function precacheAll(): Promise<void> {
       const path = FILES[index];
       if (path === undefined) return;
       try {
-        await fetchToCache(cache, path);
+        const want = hashes.slice(index * HASH_LENGTH, (index + 1) * HASH_LENGTH);
+        if (
+          sources.length > 0 &&
+          path.startsWith(REUSE_PREFIX) &&
+          (await reuseOne(cache, path, want, sources))
+        ) {
+          reused++;
+        } else {
+          await fetchToCache(cache, path);
+          fetched++;
+        }
       } catch (error) {
         failure = error ?? new Error('unknown');
         return;
@@ -186,7 +282,14 @@ async function precacheAll(): Promise<void> {
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, worker));
   if (failure !== null) throw failure;
 
-  await writeMeta(cache, { version: VERSION, installedAt: Date.now(), fileCount: total });
+  await writeMeta(cache, {
+    version: VERSION,
+    installedAt: Date.now(),
+    fileCount: total,
+    reused,
+    fetched,
+    ms: Date.now() - startedAt,
+  });
   await broadcast({ type: 'precache-progress', done: total, total });
 }
 

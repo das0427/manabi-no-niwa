@@ -11,6 +11,8 @@
  *  5. packId の形式（英小文字・数字・ハイフン、'@' なし）。見本パックは本番の packs.json に出ない
  *     （VITE_MNW_SAMPLE_PACKS=1 のビルド、または --allow-samples のときだけ許す）
  *  6. ソース: src/packs/<packId>/ が他のパックを import しない（共有データ src/packs/_data/ は可）
+ *  8. sw.js の __MNW_HASHES__ が、__MNW_FILES__ の各ファイルの sha256 の先頭 16 桁と順に合う
+ *     （SW が audio/ を前の版から写すときの照合に使う。ずれると写されず、全件を取得に戻るか、更新が止まる）
  *  7. 小学生のパックのファイルが直接読み込む本体のチャンクは、固定名の assets/pack-runtime.js と
  *     コアの共有データだけ（hash 付きの本体のチャンクを読み込むと、本体の更新だけでパックの版が変わる）
  *
@@ -50,6 +52,13 @@ function readSwFiles(distDir: string): string[] {
   const m = /const __MNW_FILES__ = (\[.*\]);/.exec(sw);
   if (!m) throw new Error('sw.js に __MNW_FILES__ がありません');
   return JSON.parse(m[1]!) as string[];
+}
+
+/** sw.js の __MNW_HASHES__（16 桁の16進を件数ぶん並べた文字列）。無いときは null */
+function readSwHashes(distDir: string): string | null {
+  const sw = readFileSync(path.join(distDir, SW_FILE), 'utf8');
+  const m = /^const __MNW_HASHES__ = "([^"\n]*)";\r?$/m.exec(sw);
+  return m ? m[1]! : null;
 }
 
 /** ビルド結果（dist）の検査 */
@@ -164,6 +173,27 @@ export async function checkDist(
       problems.push(`コアのプリキャッシュと packs.json の両方に ${f} がある`);
   }
   if (!coreFiles.has(PACKS_FILE)) problems.push(`コアのプリキャッシュに ${PACKS_FILE} が無い`);
+
+  // 8. __MNW_HASHES__ が各ファイルの内容と合う
+  const hashText = readSwHashes(distDir);
+  if (hashText === null) {
+    problems.push('sw.js に __MNW_HASHES__ がありません');
+  } else {
+    const sumOf = new Map(all.map((e) => [e.path, e.hash.slice(0, 16)]));
+    const swList = readSwFiles(distDir);
+    if (hashText.length !== swList.length * 16) {
+      problems.push(
+        `sw.js の __MNW_HASHES__ の長さ ${hashText.length} が、件数 ${swList.length} × 16 と違う`,
+      );
+    } else {
+      swList.forEach((f, i) => {
+        const got = hashText.slice(i * 16, i * 16 + 16);
+        const want = sumOf.get(f);
+        if (want === undefined) problems.push(`__MNW_FILES__ の ${f} が dist に無い`);
+        else if (got !== want) problems.push(`sw.js の __MNW_HASHES__ の ${f} が実際の内容と違う`);
+      });
+    }
+  }
 
   // 4. packs.json の内容
   const expected = buildPackIndex(partition, all);

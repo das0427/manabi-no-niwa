@@ -1740,6 +1740,16 @@ describe('parsePrecacheLists・findUnpackagedPrecache（sw.js・packs.json が�
     ]);
   });
 
+  it('__MNW_HASHES__ の行がある sw.js も、行が無いときと同じ一覧を返す（CRLF でも）', () => {
+    const files = ['icons/日本 語.png', 'index.html'];
+    const hashes = ['0123456789abcdef', 'fedcba9876543210'];
+    const withHashes = renderServiceWorker('self.x = 1;\n', 'abc123', files, hashes);
+    expect(withHashes).toContain(`const __MNW_HASHES__ = "${hashes.join('')}";`);
+    expect(parsePrecacheLists(withHashes, null)).toEqual(files);
+    expect(parsePrecacheLists(withHashes.replaceAll('\n', '\r\n'), '{}')).toEqual(files);
+    expect(parsePrecacheLists(fakeSw(files), null)).toEqual(files);
+  });
+
   it('形が違えば例外（一覧が無い・JSON でない・文字列の配列でない・files が無い）', () => {
     expect(() => parsePrecacheLists('//', null)).toThrow(/__MNW_FILES__）がありません/);
     expect(() => parsePrecacheLists('const __MNW_FILES__ = [oops];\n', null)).toThrow(/読めません/);

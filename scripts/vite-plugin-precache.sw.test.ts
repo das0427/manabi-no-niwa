@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { renderServiceWorker, transpileServiceWorker } from './vite-plugin-precache.ts';
 
@@ -14,21 +15,39 @@ const MIN = 60_000;
 type Handler = (event: unknown) => void;
 
 type MatchCall = { url: string; ignoreSearch: boolean; cacheName?: string };
+type StoredEntry = { text: string; status: number; headers: [string, string][] };
 
 function createFakeCaches() {
   const calls: MatchCall[] = [];
-  const store = new Map<string, Map<string, { text: string; status: number }>>();
+  /** open した名前の記録 */
+  const opens: string[] = [];
+  /** put の記録（キャッシュ名と URL） */
+  const puts: { cacheName: string; url: string }[] = [];
+  const counts = { keys: 0 };
+  /** match が例外を投げる cacheName（読み出しの失敗を作る） */
+  const failMatch = new Set<string>();
+  const store = new Map<string, Map<string, StoredEntry>>();
   const cacheObject = (name: string) => ({
     async put(url: string, res: Response) {
-      store.get(name)?.set(url, { text: await res.text(), status: res.status });
+      puts.push({ cacheName: name, url });
+      store.get(name)?.set(url, {
+        text: await res.text(),
+        status: res.status,
+        headers: [...res.headers.entries()],
+      });
     },
   });
   const stripSearch = (u: string) => u.split('?')[0] ?? u;
   return {
     store,
     calls,
+    opens,
+    puts,
+    counts,
+    failMatch,
     api: {
       async open(name: string) {
+        opens.push(name);
         if (!store.has(name)) store.set(name, new Map());
         return cacheObject(name);
       },
@@ -36,11 +55,13 @@ function createFakeCaches() {
         return store.delete(name);
       },
       async keys() {
+        counts.keys++;
         return [...store.keys()];
       },
       async match(url: string, options?: { cacheName?: string; ignoreSearch?: boolean }) {
         const ignoreSearch = options?.ignoreSearch === true;
         calls.push({ url, ignoreSearch, cacheName: options?.cacheName });
+        if (options?.cacheName && failMatch.has(options.cacheName)) throw new Error('match failed');
         const names = options?.cacheName ? [options.cacheName] : [...store.keys()];
         for (const n of names) {
           const entries = store.get(n);
@@ -50,7 +71,7 @@ function createFakeCaches() {
             const key = stripSearch(url);
             for (const [k, v] of entries) if (stripSearch(k) === key) hit = v;
           }
-          if (hit) return new Response(hit.text, { status: hit.status });
+          if (hit) return new Response(hit.text, { status: hit.status, headers: hit.headers });
         }
         return undefined;
       },
@@ -63,6 +84,7 @@ async function runSw(
   files: string[],
   fake: ReturnType<typeof createFakeCaches>,
   fetchImpl: (req: Request | string) => Promise<Response> = async () => new Response('body'),
+  hashes: readonly string[] = [],
 ) {
   const handlers = new Map<string, Handler>();
   const self = {
@@ -72,7 +94,7 @@ async function runSw(
     skipWaiting: async () => undefined,
     addEventListener: (type: string, fn: Handler) => handlers.set(type, fn),
   };
-  const code = renderServiceWorker(await transpileServiceWorker(), version, files);
+  const code = renderServiceWorker(await transpileServiceWorker(), version, files, hashes);
   new Function('self', 'caches', 'fetch', code)(self, fake.api, fetchImpl);
   const fire = async (type: string) => {
     const waits: Promise<unknown>[] = [];
@@ -341,5 +363,234 @@ describe('sw.js の fetch（照合の軽さ）', () => {
     // 現在の版 → パック（他の版）の順に 1 回ずつ。ignoreSearch 付きの照合し直しはない
     expect(fake.calls.map((c) => c.cacheName)).toEqual(['mnw-cur', 'mnw-pack/g3-sansu@h1']);
     expect(fake.calls.every((c) => !c.ignoreSearch)).toBe(true);
+  });
+});
+
+describe('sw.js の install（audio/ の使い回し）', () => {
+  const sha16 = (text: string): string =>
+    createHash('sha256').update(text).digest('hex').slice(0, 16);
+  const A = 'audio/a.mp3';
+  const B = 'audio/b.mp3';
+
+  /** 完成した（pending でない）コアのキャッシュを、files（パス → 本文）つきで作る */
+  async function seedCore(
+    fake: ReturnType<typeof createFakeCaches>,
+    name: string,
+    installedAt: number,
+    files: Record<string, string>,
+    extra: Record<string, unknown> = {},
+  ) {
+    const cache = await fake.api.open(name);
+    for (const [p, text] of Object.entries(files)) {
+      await cache.put(
+        `${SCOPE}${p}`,
+        new Response(text, { headers: { 'Content-Type': 'audio/mpeg', 'X-Origin': name } }),
+      );
+    }
+    await cache.put(
+      META_URL,
+      new Response(JSON.stringify({ version: name, fileCount: 1, installedAt, ...extra })),
+    );
+    fake.opens.length = 0;
+    fake.puts.length = 0;
+    fake.calls.length = 0;
+  }
+
+  /** 配信の代わり。取得した URL（scope からの相対パス）を net に記録する */
+  function network(body: (rel: string) => string = (rel) => `net:${rel}`) {
+    const net: string[] = [];
+    const fetchImpl = async (req: Request | string) => {
+      const url = typeof req === 'string' ? req : req.url;
+      net.push(url.slice(SCOPE.length));
+      return new Response(body(url.slice(SCOPE.length)));
+    };
+    return { net, fetchImpl };
+  }
+
+  const metaOf = (fake: ReturnType<typeof createFakeCaches>, name: string) =>
+    JSON.parse(fake.store.get(name)?.get(META_URL)?.text ?? '{}') as Record<string, unknown>;
+
+  it('直前の版に同じ本文の audio があれば、取得せずに写す。本文と見出しが写り、reused に数える', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    const { net, fetchImpl } = network();
+    const files = ['index.html', A];
+    const hashes = [sha16('index'), sha16('sound-a')];
+    const sw = await runSw('cur', files, fake, fetchImpl, hashes);
+    await sw.fire('install');
+    expect(net).toEqual(['index.html']);
+    const copied = fake.store.get('mnw-cur')?.get(`${SCOPE}${A}`);
+    expect(copied?.text).toBe('sound-a');
+    expect(Object.fromEntries(copied?.headers ?? [])).toMatchObject({
+      'content-type': 'audio/mpeg',
+      'x-origin': 'mnw-prev',
+    });
+    expect(metaOf(fake, 'mnw-cur')).toMatchObject({ reused: 1, fetched: 1 });
+    expect(typeof metaOf(fake, 'mnw-cur').ms).toBe('number');
+  });
+
+  it('写し元が 2 つあるときは新しい方から試し、そこに無ければ次を試す', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-old', 100, { [A]: 'stale-a', [B]: 'sound-b' });
+    await seedCore(fake, 'mnw-new', 200, { [A]: 'sound-a' });
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', [A, B], fake, fetchImpl, [sha16('sound-a'), sha16('sound-b')]);
+    await sw.fire('install');
+    expect(net).toEqual([]);
+    expect(fake.store.get('mnw-cur')?.get(`${SCOPE}${A}`)?.text).toBe('sound-a');
+    expect(fake.store.get('mnw-cur')?.get(`${SCOPE}${B}`)?.text).toBe('sound-b');
+    const order = (rel: string) =>
+      fake.calls.filter((c) => c.url === `${SCOPE}${rel}`).map((c) => c.cacheName);
+    expect(order(A)).toEqual(['mnw-new']);
+    expect(order(B)).toEqual(['mnw-new', 'mnw-old']);
+    expect(metaOf(fake, 'mnw-cur')).toMatchObject({ reused: 2, fetched: 0 });
+  });
+
+  it('本文が違えば、その 1 件だけを配信から取る', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'changed', [B]: 'sound-b' });
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', [A, B], fake, fetchImpl, [sha16('sound-a'), sha16('sound-b')]);
+    await sw.fire('install');
+    expect(net).toEqual([A]);
+    expect(fake.store.get('mnw-cur')?.get(`${SCOPE}${A}`)?.text).toBe(`net:${A}`);
+    expect(metaOf(fake, 'mnw-cur')).toMatchObject({ reused: 1, fetched: 1 });
+  });
+
+  it('audio/ 以外は、同じ本文でも配信から取る', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, {
+      'index.html': 'index',
+      'assets/a.js': 'code',
+      'fonts/f.woff2': 'font',
+      [A]: 'sound-a',
+    });
+    const { net, fetchImpl } = network();
+    const files = ['assets/a.js', A, 'fonts/f.woff2', 'index.html'];
+    const hashes = ['code', 'sound-a', 'font', 'index'].map(sha16);
+    const sw = await runSw('cur', files, fake, fetchImpl, hashes);
+    await sw.fire('install');
+    expect(net.sort()).toEqual(['assets/a.js', 'fonts/f.woff2', 'index.html']);
+    expect(metaOf(fake, 'mnw-cur')).toMatchObject({ reused: 1, fetched: 3 });
+  });
+
+  it('作りかけ（pending）のキャッシュは写し元に使わない', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-building', 100, { [A]: 'sound-a' }, { pending: true });
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', [A], fake, fetchImpl, [sha16('sound-a')]);
+    await sw.fire('install');
+    expect(net).toEqual([A]);
+    expect(fake.calls.some((c) => c.cacheName === 'mnw-building' && c.url === `${SCOPE}${A}`)).toBe(
+      false,
+    );
+  });
+
+  it('教材パックのキャッシュ（mnw-pack/…）は写し元に使わない', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-pack/g3-sansu@h1', 100, { [A]: 'sound-a' });
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', [A], fake, fetchImpl, [sha16('sound-a')]);
+    await sw.fire('install');
+    expect(net).toEqual([A]);
+  });
+
+  it('hash が無い（空）ときは全件を取得し、caches.keys も caches.match も呼ばない', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', ['index.html', A], fake, fetchImpl, []);
+    await sw.fire('install');
+    expect(net).toEqual(['index.html', A]);
+    expect(fake.counts.keys).toBe(0);
+    expect(fake.calls.filter((c) => c.cacheName === 'mnw-prev')).toEqual([]);
+  });
+
+  it('hash の数が一覧と違うときも同じ（空の __MNW_HASHES__ になり、全件を取得する）', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', ['index.html', A], fake, fetchImpl, [sha16('sound-a')]);
+    await sw.fire('install');
+    expect(net).toEqual(['index.html', A]);
+    expect(fake.counts.keys).toBe(0);
+  });
+
+  it('写し元の読み出しで例外が出ても、そのファイルは配信から取る', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    fake.failMatch.add('mnw-prev');
+    // 完成記録の読み出しも同じ cacheName の match なので、写し元の候補が空になる経路でもある
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', [A], fake, fetchImpl, [sha16('sound-a')]);
+    await sw.fire('install');
+    expect(net).toEqual([A]);
+    expect(fake.store.get('mnw-cur')?.get(`${SCOPE}${A}`)?.text).toBe(`net:${A}`);
+  });
+
+  it('候補の完成記録は読めるが、audio の読み出しだけ例外のときも、取得に回って完成する', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    const original = fake.api.match;
+    fake.api.match = async (url, options) => {
+      if (options?.cacheName === 'mnw-prev' && url === `${SCOPE}${A}`) throw new Error('read');
+      return original(url, options);
+    };
+    const { net, fetchImpl } = network();
+    const sw = await runSw('cur', [A], fake, fetchImpl, [sha16('sound-a')]);
+    await sw.fire('install');
+    expect(net).toEqual([A]);
+    expect(metaOf(fake, 'mnw-cur')).toMatchObject({ reused: 0, fetched: 1 });
+  });
+
+  it('取得の失敗で install が失敗し、自分のキャッシュは消え、写し元は中身ごと残る', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    const before = [...(fake.store.get('mnw-prev')?.entries() ?? [])];
+    const failing = async (req: Request | string) => {
+      const url = typeof req === 'string' ? req : req.url;
+      return url.endsWith('index.html') ? new Response('no', { status: 404 }) : new Response('x');
+    };
+    const sw = await runSw(
+      'bad',
+      ['index.html', A],
+      fake,
+      failing,
+      ['index', 'sound-a'].map(sha16),
+    );
+    await expect(sw.fire('install')).rejects.toThrow();
+    expect(fake.store.has('mnw-bad')).toBe(false);
+    expect([...(fake.store.get('mnw-prev')?.entries() ?? [])]).toEqual(before);
+  });
+
+  it('写し元の照合に ignoreSearch は付けず、写し元を open も put もしない', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    const { fetchImpl } = network();
+    const sw = await runSw(
+      'cur',
+      ['index.html', A],
+      fake,
+      fetchImpl,
+      ['index', 'sound-a'].map(sha16),
+    );
+    await sw.fire('install');
+    const fromSource = fake.calls.filter((c) => c.cacheName === 'mnw-prev');
+    expect(fromSource.length).toBeGreaterThan(0);
+    expect(fromSource.every((c) => !c.ignoreSearch)).toBe(true);
+    expect(fake.opens).toEqual(['mnw-cur']);
+    expect(fake.puts.every((p) => p.cacheName === 'mnw-cur')).toBe(true);
+  });
+
+  it('写したあとの activate は、今までどおり直前の版を残して古い版を消す', async () => {
+    const fake = createFakeCaches();
+    await seedCore(fake, 'mnw-oldest', 50, { [A]: 'sound-a' });
+    await seedCore(fake, 'mnw-prev', 100, { [A]: 'sound-a' });
+    const { fetchImpl } = network();
+    const sw = await runSw('cur', [A], fake, fetchImpl, [sha16('sound-a')]);
+    await sw.fire('install');
+    await sw.fire('activate');
+    expect([...fake.store.keys()].sort()).toEqual(['mnw-cur', 'mnw-prev']);
+    expect(fake.store.get('mnw-cur')?.get(`${SCOPE}${A}`)?.text).toBe('sound-a');
   });
 });

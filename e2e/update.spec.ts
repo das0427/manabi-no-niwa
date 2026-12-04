@@ -420,6 +420,7 @@ test('版だけが違う版への更新では、コアの音声を前の版の�
   await waitForNewer(env);
   await openAbout(page);
   await markPage(page);
+  const firstInstallRequests = [...swRequests]; // 古い版の最初の install の分。記録が取れていることの確かめに使う
   swRequests.length = 0; // 古い版の install の分は数えない。ここから先が、新しい版の install
   await page.getByTestId('update-apply').click();
   await expectReloaded(page);
@@ -451,6 +452,8 @@ test('版だけが違う版への更新では、コアの音声を前の版の�
   // install 中の要求の記録: 一覧のコアの音声への要求は 0 件。記録が取れていることは、配信から取った分があることで確かめる。
   // 読み込み直したあとの画面の要求（一覧に無い声など）も Service Worker を通って記録されるので、一覧の音声だけを数える
   const coreAudio = new Set(files.filter((f) => f.startsWith('audio/')).map((f) => `/${f}`));
+  // 記録が取れていることの確かめ: 古い版の最初の install は、コアの音声を全部配信から取るので、その要求が記録に入っている
+  expect(new Set(firstInstallRequests.filter((p) => coreAudio.has(p))).size).toBe(CORE_AUDIO_COUNT);
   expect(swRequests.filter((p) => coreAudio.has(p))).toEqual([]);
   expect(swRequests.length).toBeGreaterThanOrEqual(files.length - audioCount);
   expect(swRequests.some((p) => p.startsWith('/assets/'))).toBe(true);

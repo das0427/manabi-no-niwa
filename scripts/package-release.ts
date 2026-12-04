@@ -17,6 +17,9 @@
  * - dist/sw.js の事前保存の一覧と dist/packs.json のファイルが、zip に入れるファイルにすべてあるかを確かめ、
  *   無ければ止める（dist から除いた Thumbs.db などを vite が一覧に入れていると、家で install が 404 で失敗する）。
  *   これも --allow-dirty では通さない。
+ * - dist/sw.js の __MNW_HASHES__（一覧の各ファイルの sha256 の先頭 16 桁）が、zip に入れる各ファイルの実際の sha256 と
+ *   食い違えば止める（release-lib の checkSwHashes。sw.js を作り直さずに音声を変えると、家で前の版の古い音声が写る）。
+ *   行が無い sw.js と、値が空の sw.js は止めない。これも --allow-dirty では通さない。
  * - zip ごとに、入れたファイルの一覧（パス・大きさ・sha256）を release/<zip の名前>.files.txt に書く（GitHub には上げない）。
  *
  * 版の番号は git のタグ（vX.Y.Z）と比べ、古い・公開済みと同じ・大きく飛ぶなら止める（release-lib の checkReleaseVersion。

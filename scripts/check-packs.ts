@@ -16,7 +16,7 @@
  *  8. sw.js の __MNW_HASHES__ が、__MNW_FILES__ の各ファイルの sha256 の先頭 16 桁と順に合う
  *     （SW が audio/ を前の版から写すときの照合に使う。ずれると、長さが違えば全件を配信から取り、
  *     値が違えばそのファイルを配信から取る。sw.js を作り直さずに音声を変えたときは、前の版の古い音声が写る。
- *     npm run package は、同じ照合で止める）
+ *     npm run package は、同じ照合で止める。ただし __MNW_HASHES__ の行が無いときと、値が空のときは止めない）
  *
  * 使い方: tsx scripts/check-packs.ts [distDir] [--allow-samples]
  */

@@ -525,12 +525,12 @@ describe('sw.js の install（audio/ の使い回し）', () => {
     expect(metaOf(fake, 'mnw-cur')).toMatchObject({ reused: 0, fetched: 1 });
   });
 
-  it('写し元の応答が 200 でない（206）ときは、本文が合っていても配信から取る', async () => {
+  it('写し元の応答が 200 でない（404）ときは、本文が合っていても配信から取る', async () => {
     const fake = createFakeCaches();
     await seedCore(fake, 'mnw-prev', 100, {});
     await (
       await fake.api.open('mnw-prev')
-    ).put(`${SCOPE}${A}`, new Response('sound-a', { status: 206 }));
+    ).put(`${SCOPE}${A}`, new Response('sound-a', { status: 404 }));
     const { net, fetchImpl } = network();
     const sw = await runSw('cur', [A], fake, fetchImpl, [sha16('sound-a')]);
     await sw.fire('install');

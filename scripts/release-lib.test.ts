@@ -1820,6 +1820,22 @@ describe('checkSwHashes（sw.js の __MNW_HASHES__ が dist の内容と合う�
     expect(problems[0]).toContain('__MNW_HASHES__');
   });
 
+  it('CRLF の sw.js でも、値が違うファイルを 1 件返す', () => {
+    const sw = swWith(heads(table())).replaceAll('\n', '\r\n');
+    const problems = checkSwHashes(sw, table({ 'audio/a.mp3': 'changed' }));
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('audio/a.mp3');
+  });
+
+  it('2 件の hash を入れ替えると、2 件とも返す', () => {
+    const good = heads(table());
+    const swapped = [good[1]!, good[0]!, good[2]!];
+    const problems = checkSwHashes(swWith(swapped), table());
+    expect(problems).toHaveLength(2);
+    expect(problems[0]).toContain('audio/a.mp3');
+    expect(problems[1]).toContain('icons/icon.png');
+  });
+
   it('長さが件数 × 16 と違うときと、表に無いファイルも返す', () => {
     const good = heads(table());
     const longer = swWith(good).replace(good.join(''), `${good.join('')}0`);

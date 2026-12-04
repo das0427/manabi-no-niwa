@@ -13,8 +13,9 @@ import type { Plugin, ResolvedConfig } from 'vite';
  * 「コア」と「小学生の教材パック」に分け、
  *  - dist/packs.json: { [packId]: { files, bytes, hash } }（パックごとの取得単位。コアに含める）
  *  - dist/sw.js: src/sw/sw.ts を変換し、先頭にコアの版IDとコアのファイル一覧を埋め込んだもの
- *    （一覧の次の行に、各ファイルの内容の sha256 の先頭 16 桁を並べた __MNW_HASHES__ も埋め込む。SW が audio/ を前の版から写す照合に使う。
- *    hash は版IDの入力ではない。entries から決まるので、版IDは変わらない）
+ *    （一覧の次の行に、各ファイルの内容の sha256 の先頭 16 桁を並べた __MNW_HASHES__ も埋め込む。
+ *    SW が audio/ を前の版から写すかどうかの照合に使う。__MNW_HASHES__ を足しても、版IDの入力は増えない。
+ *    どちらも entries の sha256 から決まる）
  *  - dist/version.json: { version（SW の版ID）, fileCount, totalBytes, appVersion（package.json の版。ビルドのときだけ） }
  * を出力する。版ID はコアのファイル（packs.json を含む）だけから作り、パックのファイルの内容は含めない。
  * あわせて本番ビルドの index.html に CSP を入れる。

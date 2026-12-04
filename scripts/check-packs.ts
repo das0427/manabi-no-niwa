@@ -11,10 +11,12 @@
  *  5. packId の形式（英小文字・数字・ハイフン、'@' なし）。見本パックは本番の packs.json に出ない
  *     （VITE_MNW_SAMPLE_PACKS=1 のビルド、または --allow-samples のときだけ許す）
  *  6. ソース: src/packs/<packId>/ が他のパックを import しない（共有データ src/packs/_data/ は可）
- *  8. sw.js の __MNW_HASHES__ が、__MNW_FILES__ の各ファイルの sha256 の先頭 16 桁と順に合う
- *     （SW が audio/ を前の版から写すときの照合に使う。ずれると写されず、全件を取得に戻るか、更新が止まる）
  *  7. 小学生のパックのファイルが直接読み込む本体のチャンクは、固定名の assets/pack-runtime.js と
  *     コアの共有データだけ（hash 付きの本体のチャンクを読み込むと、本体の更新だけでパックの版が変わる）
+ *  8. sw.js の __MNW_HASHES__ が、__MNW_FILES__ の各ファイルの sha256 の先頭 16 桁と順に合う
+ *     （SW が audio/ を前の版から写すときの照合に使う。ずれると、長さが違えば全件を配信から取り、
+ *     値が違えばそのファイルを配信から取る。sw.js を作り直さずに音声を変えたときは、前の版の古い音声が写る。
+ *     npm run package は、同じ照合で止める）
  *
  * 使い方: tsx scripts/check-packs.ts [distDir] [--allow-samples]
  */

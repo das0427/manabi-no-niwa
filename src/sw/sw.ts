@@ -1,7 +1,7 @@
 /**
  * まなびのにわ Service Worker（ソース）。
  *
- * ビルド時に scripts/vite-plugin-precache.ts が次の 2 つの定数を先頭に付けて dist/sw.js を作る:
+ * ビルド時に scripts/vite-plugin-precache.ts が次の 3 つの定数を先頭に付けて dist/sw.js を作る:
  *   __MNW_VERSION__ : 版ID（dist の全ファイルの内容ハッシュ + このソースのハッシュ）
  *   __MNW_FILES__   : プリキャッシュするファイルの一覧（sw.js 自身と .map を除く。scope からの相対パス）
  *   __MNW_HASHES__  : 一覧の各ファイルの内容の sha256 の先頭 16 桁を、一覧と同じ順に並べた 1 つの文字列（使い回しの照合用）
@@ -9,8 +9,9 @@
  *
  * 方針（docs/architecture.md 7章）:
  *  - install: 版ごとのキャッシュ `mnw-<版ID>` に全件を取得。1 件でも失敗したら install 失敗（半端な版を使わない）
- *    ただし audio/ の下は、直前に完成した版のキャッシュ（CACHE_NAME 以外。新しい順）に、sha256 が __MNW_HASHES__ と
- *    合う同じファイルがあれば、配信から取らずにそのまま写す（写し元は読むだけ。開かない・消さない）。
+ *    ただし audio/ の下は、自分以外の完成したコアのキャッシュ（`mnw-pack/` を除く `mnw-*`。完成の新しい順）に、
+ *    同じパスで sha256 が __MNW_HASHES__ と合うファイルがあれば、配信から取らずにそのまま写す
+ *    （写し元は読むだけ。caches.open は呼ばず、消さない）。
  *    写せない理由が何であっても（定数 REUSE_ENABLED が偽・hash が無い・crypto.subtle が無い・写し元が無い・合わない）、
  *    そのファイルは今までどおり配信から取る。assets/ と index.html などは常に配信から取る
  *  - activate: 現在と「直前の版」以外の `mnw-*` を削除。clients.claim() は使わない
@@ -74,7 +75,7 @@ const sw = self as unknown as SwScope;
 
 const VERSION: string = __MNW_VERSION__;
 const FILES: readonly string[] = __MNW_FILES__;
-/** 使い回しの止める口。偽にすると、すべて配信から取る（戻すときは版の番号を上げて出す） */
+/** 使い回しを止めるための定数。偽にすると、すべて配信から取る（戻すときは版の番号を上げて出す） */
 const REUSE_ENABLED = true;
 /** 使い回すファイルの範囲（scope からの相対パスの先頭）。assets/ は HTTP キャッシュの書き直しのため対象外 */
 const REUSE_PREFIX = 'audio/';

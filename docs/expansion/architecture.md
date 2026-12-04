@@ -178,7 +178,7 @@ type Verdict =
 - 遅延読み込み: `import(\`../packs/${id}/index.ts\`)`。Vite の `manualChunks`（rolldown の codeSplitting）でパック配下のモジュールを `packs/<id>/` のチャンクに閉じ込める。入口の index.ts だけはグループに入れず `assets/packs/<id>/index.js` にする（グループに入れると rolldown が名前空間の補助関数を本体の hash 付きチャンクから import し、本体の更新でパックの版が変わるため。2.1.0）。パックのファイル名に hash は付けない（版は packs.json の hash）。
 - パック間で共有するコードは `engines/`・`core/` に置いてコアに含める規約（1章）。
 - `npm run check:packs`: 「各パックの入口から辿れるチャンクが、コアかそのパック自身だけ」であることを build manifest から機械検査する。
-- precache プラグイン（scripts/vite-plugin-precache.ts）: `assets/packs/**` と `audio/<packId>/**` をコアの `__MNW_FILES__` から除外し、`dist/packs.json` を出力する: `{ [packId]: { files: string[], bytes: number, hash: string } }`。**コアの版ID（`__MNW_VERSION__`）にパックの内容を含めない**。ただし `packs.json` 自体はコアに含めるので、パックの hash が変わると `packs.json` が変わり、コアの版IDも変わる。つまり、パックだけの更新でもコアは入れ直しになる。入れ直しのときは、前の版のキャッシュから、中身の同じ音声（`audio/` の下）を sha256 で確かめて写す。配信から取る音声は、中身の変わったものだけになる（docs/architecture.md 7.1。`sw.js` の `__MNW_HASHES__`）。`audio/` 以外は、これまでどおり全件を配信から取る。
+- precache プラグイン（scripts/vite-plugin-precache.ts）: `assets/packs/**` と `audio/<packId>/**` をコアの `__MNW_FILES__` から除外し、`dist/packs.json` を出力する: `{ [packId]: { files: string[], bytes: number, hash: string } }`。**パックのファイルは、コアの版ID（`__MNW_VERSION__`）の計算に直接は入れない**。ただし `packs.json` 自体はコアに含めるので、パックの hash が変わると `packs.json` が変わり、コアの版IDも変わる。つまり、パックだけの更新でもコアは入れ直しになる。入れ直しのときは、コアの音声（`__MNW_FILES__` の `audio/` の下）を、前の版のキャッシュから sha256 で確かめて写す。写し元があれば、配信から取るのは中身の変わった音声と新しい音声だけになる（docs/architecture.md 7.1。`sw.js` の `__MNW_HASHES__`）。写し元が無いとき（初めての install など）と `audio/` 以外は、これまでどおり全件を配信から取る。パックの音声は、これまでどおりパックの取り直しで取る（6.3）。
 - 音声は `public/audio/<packId>/*.mp3`。
 
 ### 6.3 取得とキャッシュ（Service Worker と保護者画面。R#4、R#26）

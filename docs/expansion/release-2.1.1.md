@@ -55,7 +55,7 @@
 ## 配布
 - 本体 `manabi-no-niwa-2.1.1.zip` と、小学生の教材の音声 `-audio-g1-g2.zip`・`-audio-g3-g4.zip`・`-audio-g5-g6.zip` の4つです。大きさは、本体 約180MB・g1-g2 約370MB・g3-g4 約880MB・g5-g6 約1.3GB で、目安は 2.1.0 と同じです。音声の zip 3つは、2.1.0 とバイト数まで同じです。
 - 4つの zip の中のファイルは合計 121,183（ほかに、どの zip かを示すファイルが zip ごとに1つずつ）で、2.1.0 と同じ数です。初回の準備でブラウザに保存するファイルは 10,577 で、これも同じです。
-- 音声の zip 3つは、中のファイルの一覧も `contentId` も 2.1.0 と同じです。zip の sha256 が 2.1.0 と違うのは、どの zip かを示すファイル（`parts/<kind>.json`）に、バージョンの番号を書いているためです。
+- 音声の zip 3つは、中のファイルの一覧も `contentId` も 2.1.0 と同じです。zip の sha256 が 2.1.0 と違うのは、zip の中の各ファイルに zip を作った日時が入ることと、どの zip かを示すファイル（`parts/<kind>.json`）にバージョンの番号を書いていることのためです。どの zip かを示すファイルのほかは、中のファイルの CRC も 2.1.0 と同じです。更新の仕組みは sha256 ではなく `contentId` で比べるので、2.1.0 から更新するときは音声の zip をダウンロードしません。
 - 本体の zip で 2.1.0 から変わったのは、README.md・docs/device-checklist.md・deploy/zorin/serve.py と、dist の index.html・sw.js・version.json・assets の JS と CSS 18組（名前の hash が変わったもの）です。dist/packs.json は同じです。
 - リリースには、自動更新の仕組みが使う `manabi-no-niwa-update.json`（schema 1・version 2.1.1・minVersion 2.1.0・notes 5行・音声を含む4つの zip の情報）と、zip ごとの `.sha256` も付けます。
 

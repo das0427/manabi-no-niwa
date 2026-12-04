@@ -263,9 +263,13 @@ describe('finalizeDist', () => {
     expect(hashes).toBe(want);
   });
 
-  it('hash は版ID の入力を増やさない（版ID は一覧とファイルの内容から決まる）', async () => {
+  it('__MNW_HASHES__ を足しても、版ID の入力は増えない（computeVersion の値と同じ。2 回作っても同じ）', async () => {
     const first = await finalizeDist(dir);
     const swFirst = await readFile(path.join(dir, 'sw.js'), 'utf8');
+    expect(swFirst).toContain('const __MNW_HASHES__ = "');
+    expect(first.version).toBe(
+      computeVersion(await listDistFiles(dir), await transpileServiceWorker()),
+    );
     const again = await finalizeDist(dir);
     expect(again.version).toBe(first.version);
     expect(await readFile(path.join(dir, 'sw.js'), 'utf8')).toBe(swFirst);

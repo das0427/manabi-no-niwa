@@ -15,6 +15,7 @@ import {
 import { throttleOver } from './helpers/fake-github';
 import { listenInRange } from './helpers/ports';
 import {
+  CORE_AUDIO_COUNT,
   NEW_VERSION,
   OLD_VERSION,
   SAMPLE_PACK,
@@ -399,6 +400,66 @@ test('2.1.0 で開く → 自動の確認 → 「更新する」を 1 回 → 2.
   expect(env.fake.log.every((r) => !r.path.includes('?'))).toBe(true);
   // アプリ（ブラウザ）は、配信以外へ通信していない（BC-03）
   expect(requests.foreign()).toEqual([]);
+});
+
+test('版だけが違う版への更新では、コアの音声を前の版のキャッシュから写し、配信から取らない', async ({
+  page,
+}) => {
+  test.setTimeout(300_000);
+  const { next, old } = fixture;
+  const env = await makeEnv();
+
+  // Service Worker が出す要求も、context の request に入る（Playwright 1.64 の Chromium。serviceWorker() で見分ける）
+  const swRequests: string[] = [];
+  page.context().on('request', (req) => {
+    if (req.serviceWorker() !== null) swRequests.push(new URL(req.url()).pathname);
+  });
+
+  await openApp(page, env);
+  await prepareOffline(page);
+  await waitForNewer(env);
+  await openAbout(page);
+  await markPage(page);
+  swRequests.length = 0; // 古い版の install の分は数えない。ここから先が、新しい版の install
+  await page.getByTestId('update-apply').click();
+  await expectReloaded(page);
+  await openAbout(page);
+  await expect(page.getByText(`キャッシュのバージョン: ${next.swVersion}`)).toBeVisible();
+  expect(old.swVersion).not.toBe(next.swVersion);
+
+  // 新しい dist の sw.js の一覧から、audio/ の件数と、そのほかの件数を数える
+  const sw = readFileSync(path.join(env.sandbox.app, 'dist', 'sw.js'), 'utf8');
+  const list = /^const __MNW_FILES__ = (\[[^\n]*\]);\r?$/m.exec(sw);
+  expect(list, 'sw.js に __MNW_FILES__ の行が無い').not.toBeNull();
+  const files = JSON.parse(list![1]!) as string[];
+  const audioCount = files.filter((f) => f.startsWith('audio/')).length;
+  expect(audioCount).toBe(CORE_AUDIO_COUNT);
+
+  // 新しいキャッシュの完成の記録: 音声は全部写し、ほかは全部配信から取っている
+  const meta = await page.evaluate(async (cacheName) => {
+    const hit = await caches.match('/__mnw-meta.json', { cacheName });
+    return hit ? ((await hit.json()) as Record<string, unknown>) : null;
+  }, `mnw-${next.swVersion}`);
+  expect(meta).toMatchObject({
+    version: next.swVersion,
+    fileCount: files.length,
+    reused: audioCount,
+    fetched: files.length - audioCount,
+  });
+  expect(typeof meta!.ms).toBe('number');
+
+  // install 中の要求の記録: audio/ への要求は 0 件。記録が取れていることは、配信から取った分があることで確かめる
+  expect(swRequests.filter((p) => p.startsWith('/audio/'))).toEqual([]);
+  expect(swRequests.length).toBeGreaterThanOrEqual(files.length - audioCount);
+  expect(swRequests.some((p) => p.startsWith('/assets/'))).toBe(true);
+
+  // 写した音声の中身は、配信のものと同じ
+  const served = await rawRequest(env.serve.port, 'GET', '/audio/e2e-core-1.mp3');
+  const copied = await page.evaluate(async (cacheName) => {
+    const hit = await caches.match('/audio/e2e-core-1.mp3', { cacheName });
+    return hit ? await hit.text() : null;
+  }, `mnw-${next.swVersion}`);
+  expect(copied).toBe(served.body.toString('utf8'));
 });
 
 test('音声の部品も変わった版では、その zip も取得して入れる', async () => {

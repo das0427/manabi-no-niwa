@@ -42,6 +42,7 @@ import {
   compareVersions,
   contentListText,
   findTagsNotAtHead,
+  checkSwHashes,
   findUnpackagedPrecache,
   isVersion,
   packPart,
@@ -271,6 +272,30 @@ for (const [kind, list] of groups) {
     ),
   ].sort();
   const part = packPart({ version: pkg.version, kind, entries, roots });
+  // sw.js の __MNW_HASHES__ が、zip に入れる各ファイルの sha256 と合うか（コアのファイルはすべて main に入る）。
+  // 合わないと、前の版の古い音声が新しい版に写ることがある。zip を書く前に止める（--allow-dirty でも通さない）
+  if (kind === MAIN_KIND) {
+    const swEntry = entries.find((e) => e.name === `${TOP}/dist/sw.js`);
+    const swText = swEntry
+      ? Buffer.from(swEntry.data).toString('utf8')
+      : readFileSync(path.join(dist, 'sw.js'), 'utf8');
+    const distSums = new Map(
+      part.content
+        .filter((c) => c.path.startsWith('dist/'))
+        .map((c): [string, string] => [c.path.slice('dist/'.length), c.sha256]),
+    );
+    const mismatches = checkSwHashes(swText, distSums);
+    if (mismatches.length > 0) {
+      const shown = mismatches.slice(0, 20).map((p) => `  ${p}`);
+      const more = mismatches.length > 20 ? `\n  ほか ${mismatches.length - 20} 件` : '';
+      die(
+        `sw.js の __MNW_HASHES__ が、dist の実際のファイルと合いません（${mismatches.length} 件）:\n${shown.join('\n')}${more}\n` +
+          'ビルドのあとに dist のファイルを直接変えたか、sw.js だけが古いと考えられます。' +
+          'このまま公開すると、家のサービスワーカーが前の版の古い音声を新しい版に写すことがあります。' +
+          'npm run build をやり直してください（--allow-dirty でも通しません）。',
+      );
+    }
+  }
   const out = path.join(releaseDir, part.name);
   writeFileSync(out, part.zip);
   writeFileSync(`${out}.sha256`, sha256FileText(part.sha256, part.name));

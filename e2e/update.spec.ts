@@ -448,8 +448,10 @@ test('版だけが違う版への更新では、コアの音声を前の版の�
   });
   expect(typeof meta!.ms).toBe('number');
 
-  // install 中の要求の記録: audio/ への要求は 0 件。記録が取れていることは、配信から取った分があることで確かめる
-  expect(swRequests.filter((p) => p.startsWith('/audio/'))).toEqual([]);
+  // install 中の要求の記録: 一覧のコアの音声への要求は 0 件。記録が取れていることは、配信から取った分があることで確かめる。
+  // 読み込み直したあとの画面の要求（一覧に無い声など）も Service Worker を通って記録されるので、一覧の音声だけを数える
+  const coreAudio = new Set(files.filter((f) => f.startsWith('audio/')).map((f) => `/${f}`));
+  expect(swRequests.filter((p) => coreAudio.has(p))).toEqual([]);
   expect(swRequests.length).toBeGreaterThanOrEqual(files.length - audioCount);
   expect(swRequests.some((p) => p.startsWith('/assets/'))).toBe(true);
 

@@ -1,7 +1,7 @@
 {
   "name": "manabi-no-niwa",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "2歳〜小6向け 日本語のオフライン学習アプリ（ブラウザ / PWA）",
   "license": "MIT",
   "type": "module",

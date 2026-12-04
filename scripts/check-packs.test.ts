@@ -270,6 +270,57 @@ describe('checkDist（npm run check:packs）', () => {
   });
 });
 
+describe('checkDist 検査 8（__MNW_HASHES__）', () => {
+  async function editSw(fn: (sw: string) => string): Promise<void> {
+    const file = path.join(dir, 'sw.js');
+    await writeFile(file, fn(await readFile(file, 'utf8')), 'utf8');
+  }
+  const hashesOf = (sw: string): string => /const __MNW_HASHES__ = "([^"]*)";/.exec(sw)?.[1] ?? '';
+
+  it('正しく作った dist では、__MNW_HASHES__ の違反は出ない', async () => {
+    await finalizeDist(dir);
+    const sw = await readFile(path.join(dir, 'sw.js'), 'utf8');
+    expect(hashesOf(sw)).toHaveLength((await swFiles()).length * 16);
+    expect((await checkDist(dir)).problems).toEqual([]);
+  });
+
+  it('ファイルの内容と合わない hash を見つける（どのファイルかも出す）', async () => {
+    await finalizeDist(dir);
+    await editSw((sw) => {
+      const h = hashesOf(sw);
+      // 先頭のファイル（assets/index-1.css）の 16 桁だけを変える
+      const bad = (h[0] === '0' ? '1' : '0') + h.slice(1);
+      return sw.replace(`"${h}"`, `"${bad}"`);
+    });
+    const problems = (await checkDist(dir)).problems;
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('__MNW_HASHES__ の assets/index-1.css が実際の内容と違う');
+  });
+
+  it('長さが件数と合わないとき・空のときは、長さの食い違いとして見つける', async () => {
+    await finalizeDist(dir);
+    await editSw((sw) =>
+      sw.replace(/const __MNW_HASHES__ = "[^"]*";/, 'const __MNW_HASHES__ = "";'),
+    );
+    expect((await checkDist(dir)).problems.join('\n')).toContain('__MNW_HASHES__ の長さ 0');
+  });
+
+  it('行そのものが無いときも見つける', async () => {
+    await finalizeDist(dir);
+    await editSw((sw) => sw.replace(/^const __MNW_HASHES__ = .*\n/m, ''));
+    expect((await checkDist(dir)).problems.join('\n')).toContain(
+      'sw.js に __MNW_HASHES__ がありません',
+    );
+  });
+
+  it('ファイルを変えたあと sw.js を作り直さないと、食い違いを見つける', async () => {
+    await finalizeDist(dir);
+    await put('audio/app.mp3', 'core audio changed');
+    const problems = (await checkDist(dir)).problems.join('\n');
+    expect(problems).toContain('__MNW_HASHES__ の audio/app.mp3 が実際の内容と違う');
+  });
+});
+
 describe('checkSources', () => {
   it('パックが別のパックを import すると違反（共有データ・パックの外は可）', async () => {
     const packs = path.join(dir, 'src-packs');

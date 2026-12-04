@@ -52,6 +52,8 @@ const VERSION_RE = /^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,5})$/;
 const TAG_VERSION_RE = /^v(\d{1,4})\.(\d{1,4})\.(\d{1,6})$/;
 const KIND_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
+/** sw.js の __MNW_HASHES__ の 1 ファイルぶんの桁数（sha256 の先頭） */
+const SW_HASH_LENGTH = 16;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function fail(message: string): never {
@@ -1154,4 +1156,39 @@ export function findUnpackagedPrecache(
 ): string[] {
   const have = new Set(distRels);
   return [...new Set(precached.filter((p) => !have.has(p)))].sort(comparePath);
+}
+
+/**
+ * sw.js の __MNW_HASHES__（一覧 __MNW_FILES__ の各ファイルの sha256 の先頭 16 桁を、一覧と同じ順に並べた文字列）が、
+ * 実際のファイルの内容と合うかを確かめて、食い違いを文で返す（無ければ []）。
+ * sha256ByDistRel は、zip に入れる各ファイルの dist からの相対パス → sha256（小文字の 64 桁）。
+ * 家の service worker は、前の版の audio/ をこの値で確かめて写す。sw.js を作り直さずに音声だけ変えると、
+ * 古い値が前の版の古い音声と合って、古い音声が新しい版に写るので、zip を作る前に止める。
+ * __MNW_HASHES__ の行が無い sw.js（この仕組みより古い版）と、値が空の sw.js（家では何も写さず、全件を配信から取る）は
+ * 確かめない（[]）。
+ */
+export function checkSwHashes(
+  swText: string,
+  sha256ByDistRel: ReadonlyMap<string, string>,
+): string[] {
+  const m = /^const __MNW_HASHES__ = "([^"\n]*)";\r?$/m.exec(swText);
+  if (m === null || m[1] === '') return [];
+  const hashes = m[1]!;
+  const files = parsePrecacheLists(swText, null);
+  if (hashes.length !== files.length * SW_HASH_LENGTH) {
+    return [
+      `sw.js の __MNW_HASHES__ の長さ ${hashes.length} が、件数 ${files.length} × ${SW_HASH_LENGTH} と違います`,
+    ];
+  }
+  const problems: string[] = [];
+  files.forEach((f, i) => {
+    const sha = sha256ByDistRel.get(f);
+    const got = hashes.slice(i * SW_HASH_LENGTH, (i + 1) * SW_HASH_LENGTH);
+    if (sha === undefined) {
+      problems.push(`__MNW_FILES__ の ${f} が、zip に入れるファイルにありません`);
+    } else if (got !== sha.slice(0, SW_HASH_LENGTH)) {
+      problems.push(`sw.js の __MNW_HASHES__ の ${f} が、実際の内容と違います`);
+    }
+  });
+  return problems;
 }

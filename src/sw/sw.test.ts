@@ -47,6 +47,86 @@ describe('Service Worker の precache', () => {
   });
 });
 
+describe('Service Worker の install（使い回しの条件）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  const FILES = ['index.html', 'audio/a.mp3', 'audio/b.mp3'];
+
+  /** hashes を __MNW_HASHES__ として渡して install を流し、取得した URL と caches の呼び出しを返す */
+  async function install(hashes: string | undefined, options: { subtle?: boolean } = {}) {
+    const listeners = new Map<string, Listener>();
+    const fetched: string[] = [];
+    const calls: string[] = [];
+    const cacheObj = { put: async () => undefined };
+    vi.stubGlobal('__MNW_VERSION__', 'v1');
+    vi.stubGlobal('__MNW_FILES__', FILES);
+    if (hashes !== undefined) vi.stubGlobal('__MNW_HASHES__', hashes);
+    if (options.subtle === false) vi.stubGlobal('crypto', {});
+    vi.stubGlobal('self', {
+      location: { origin: 'http://localhost' },
+      registration: { scope: 'http://localhost/' },
+      clients: { matchAll: async () => [] },
+      skipWaiting: async () => undefined,
+      addEventListener: (type: string, fn: Listener) => void listeners.set(type, fn),
+    });
+    vi.stubGlobal('caches', {
+      delete: async () => true,
+      open: async () => cacheObj,
+      keys: async () => {
+        calls.push('keys');
+        return [];
+      },
+      match: async () => {
+        calls.push('match');
+        return undefined;
+      },
+    });
+    vi.stubGlobal('fetch', async (req: Request) => {
+      fetched.push(new URL(req.url).pathname);
+      return new Response('x', { status: 200 });
+    });
+    await import('./sw');
+    let pending: Promise<unknown> = Promise.resolve();
+    listeners.get('install')?.({ waitUntil: (p) => void (pending = p) });
+    await pending;
+    return { fetched: fetched.sort(), calls };
+  }
+
+  const ALL = ['/audio/a.mp3', '/audio/b.mp3', '/index.html'];
+  const hex = (n: number) => 'ab'.repeat(8).repeat(n);
+
+  it('__MNW_HASHES__ が無いときは、全件を取得し、caches.keys・caches.match を呼ばない', async () => {
+    const r = await install(undefined);
+    expect(r.fetched).toEqual(ALL);
+    expect(r.calls).toEqual([]);
+  });
+
+  it('空・長さが違う・16進でない・大文字のときも同じ', async () => {
+    for (const bad of ['', hex(2), hex(4), 'zz'.repeat(24), 'AB'.repeat(24)]) {
+      const r = await install(bad);
+      expect(r.fetched).toEqual(ALL);
+      expect(r.calls).toEqual([]);
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it('crypto.subtle が無いときも同じ', async () => {
+    const r = await install(hex(3), { subtle: false });
+    expect(r.fetched).toEqual(ALL);
+    expect(r.calls).toEqual([]);
+  });
+
+  it('hash が正しい形なら、写し元の候補を調べる（caches.keys を呼ぶ）。無ければ全件を取得する', async () => {
+    const r = await install(hex(3));
+    expect(r.fetched).toEqual(ALL);
+    expect(r.calls).toEqual(['keys']);
+  });
+});
+
 type FetchEvent = {
   request: Request;
   respondWith(p: Response | Promise<Response>): void;

@@ -43,6 +43,8 @@ export const NEW_VERSION = '2.2.0';
 export const RELEASE_DATE = '2026-11-20';
 export const DEFAULT_NOTES = ['小学4年の算数に「がい数」を足しました'];
 export const SAMPLE_PACK = '_sample-a';
+/** コアの音声（audio/ の直下。パックに入らない）の見本の数。service worker の audio/ の使い回しを見るための材料 */
+export const CORE_AUDIO_COUNT = 3;
 
 export interface ReleasePart {
   packed: PackedPart;
@@ -95,7 +97,10 @@ async function buildApp(version: string, outDir: string, publicDir: string): Pro
   await writeFile(file, `${JSON.stringify(info, null, 2)}\n`, 'utf8');
 }
 
-/** public/ から、おうち用の音声を外した写しを作る（見本パックの音声 audio/_sample-* は残す） */
+/**
+ * public/ から、おうち用の音声を外した写しを作る（見本パックの音声 audio/_sample-* は残す）。
+ * 代わりに、コアの音声の見本 CORE_AUDIO_COUNT 本（audio/e2e-core-<n>.mp3。どの版も同じ中身）を足す
+ */
 async function copySmallPublic(dest: string): Promise<void> {
   const audio = path.join(ROOT, 'public', 'audio');
   await cp(path.join(ROOT, 'public'), dest, {
@@ -106,6 +111,9 @@ async function copySmallPublic(dest: string): Promise<void> {
       return rel.startsWith('_sample-');
     },
   });
+  for (let n = 1; n <= CORE_AUDIO_COUNT; n++) {
+    writeFileSync(path.join(dest, 'audio', `e2e-core-${n}.mp3`), `mnw-e2e-core-audio-${n}`);
+  }
 }
 
 async function readPackIndex(distDir: string): Promise<PackIndex> {

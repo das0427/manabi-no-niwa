@@ -30,6 +30,7 @@ import {
   audioPackIdOf,
   buildManifest,
   checkReleaseSources,
+  checkSwHashes,
   checkReleaseVersion,
   compareVersions,
   computeContentId,
@@ -1740,6 +1741,16 @@ describe('parsePrecacheLists・findUnpackagedPrecache（sw.js・packs.json が�
     ]);
   });
 
+  it('__MNW_HASHES__ の行がある sw.js も、行が無いときと同じ一覧を返す（CRLF でも）', () => {
+    const files = ['icons/日本 語.png', 'index.html'];
+    const hashes = ['0123456789abcdef', 'fedcba9876543210'];
+    const withHashes = renderServiceWorker('self.x = 1;\n', 'abc123', files, hashes);
+    expect(withHashes).toContain(`const __MNW_HASHES__ = "${hashes.join('')}";`);
+    expect(parsePrecacheLists(withHashes, null)).toEqual(files);
+    expect(parsePrecacheLists(withHashes.replaceAll('\n', '\r\n'), '{}')).toEqual(files);
+    expect(parsePrecacheLists(fakeSw(files), null)).toEqual(files);
+  });
+
   it('形が違えば例外（一覧が無い・JSON でない・文字列の配列でない・files が無い）', () => {
     expect(() => parsePrecacheLists('//', null)).toThrow(/__MNW_FILES__）がありません/);
     expect(() => parsePrecacheLists('const __MNW_FILES__ = [oops];\n', null)).toThrow(/読めません/);
@@ -1781,6 +1792,67 @@ describe('入れたファイルの一覧（.files.txt）', () => {
 });
 
 // ---- package-release.ts を、使い捨てのリポジトリの中で本当に動かす（フラグのつなぎ込みを見る）
+
+describe('checkSwHashes（sw.js の __MNW_HASHES__ が dist の内容と合うか）', () => {
+  const body: Record<string, string> = {
+    'audio/a.mp3': 'sound-a',
+    'icons/icon.png': 'png',
+    'index.html': 'index',
+  };
+  const files = Object.keys(body);
+  const table = (over: Record<string, string> = {}): Map<string, string> =>
+    new Map(Object.entries({ ...body, ...over }).map(([p, text]) => [p, sha256Hex(text)]));
+  const heads = (m: Map<string, string>): string[] => files.map((f) => m.get(f)!.slice(0, 16));
+  const swWith = (hashes: readonly string[]): string =>
+    renderServiceWorker('self.x = 1;\n', 'abc123', files, hashes);
+
+  it('各ファイルの sha256 の先頭 16 桁と順に合えば []（CRLF の sw.js でも）', () => {
+    const sw = swWith(heads(table()));
+    expect(checkSwHashes(sw, table())).toEqual([]);
+    expect(checkSwHashes(sw.replaceAll('\n', '\r\n'), table())).toEqual([]);
+  });
+
+  it('内容が違うファイルを、パスつきで返す（sw.js を作り直さずに音声を変えたとき）', () => {
+    const sw = swWith(heads(table()));
+    const problems = checkSwHashes(sw, table({ 'audio/a.mp3': 'changed' }));
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('audio/a.mp3');
+    expect(problems[0]).toContain('__MNW_HASHES__');
+  });
+
+  it('CRLF の sw.js でも、値が違うファイルを 1 件返す', () => {
+    const sw = swWith(heads(table())).replaceAll('\n', '\r\n');
+    const problems = checkSwHashes(sw, table({ 'audio/a.mp3': 'changed' }));
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('audio/a.mp3');
+  });
+
+  it('2 件の hash を入れ替えると、2 件とも返す', () => {
+    const good = heads(table());
+    const swapped = [good[1]!, good[0]!, good[2]!];
+    const problems = checkSwHashes(swWith(swapped), table());
+    expect(problems).toHaveLength(2);
+    expect(problems[0]).toContain('audio/a.mp3');
+    expect(problems[1]).toContain('icons/icon.png');
+  });
+
+  it('長さが件数 × 16 と違うときと、表に無いファイルも返す', () => {
+    const good = heads(table());
+    const longer = swWith(good).replace(good.join(''), `${good.join('')}0`);
+    expect(checkSwHashes(longer, table())).toEqual([expect.stringContaining('長さ')]);
+    const missing = table();
+    missing.delete('icons/icon.png');
+    expect(checkSwHashes(swWith(good), missing)).toEqual([
+      expect.stringContaining('icons/icon.png'),
+    ]);
+  });
+
+  it('__MNW_HASHES__ が無い sw.js（古い版）と、空の値は確かめない', () => {
+    const old = 'const __MNW_FILES__ = ["index.html"];\nself.x = 1;\n';
+    expect(checkSwHashes(old, new Map())).toEqual([]);
+    expect(checkSwHashes(swWith([]), new Map())).toEqual([]);
+  });
+});
 
 const TSX_CLI = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -2053,6 +2125,31 @@ describe('package-release.ts（使い捨てのリポジトリで動かす）', {
     const ok = runPackage(repo);
     expect(ok.code, ok.err).toBe(0);
     expect(zipNames(repo)).toContain(`${TOP}/dist/icons/icon.png`);
+  });
+
+  it('sw.js の __MNW_HASHES__ が dist の音声と食い違えば（build のあとに音声を差し替えた）、zip を作る前に止める。作り直せば通る', async () => {
+    const repo = newPackageProject();
+    const dist = path.join(repo, 'dist');
+    rmSync(path.join(dist, 'icons', 'Thumbs.db'));
+    rmSync(path.join(dist, 'desktop.ini'));
+    mkdirSync(path.join(dist, 'audio'), { recursive: true });
+    writeFileSync(path.join(dist, 'audio', 'a.mp3'), 'old-sound');
+    await finalizeDist(dist, { appVersion: '2.1.0' });
+    expect(readFileSync(path.join(dist, 'sw.js'), 'utf8')).toContain('"audio/a.mp3"');
+    // sw.js は作り直さずに、音声だけを変える
+    writeFileSync(path.join(dist, 'audio', 'a.mp3'), 'new-sound');
+    for (const args of [[], ['--allow-dirty']]) {
+      const r = runPackage(repo, args);
+      expect(r.code, `${args.join(' ')}\n${r.err}`).toBe(1);
+      expect(r.err).toContain('__MNW_HASHES__');
+      expect(r.err).toContain('audio/a.mp3');
+      expect(r.err).toContain('npm run build をやり直してください');
+      expect(existsSync(path.join(repo, 'release', 'manabi-no-niwa-2.1.0.zip'))).toBe(false);
+    }
+    await finalizeDist(dist, { appVersion: '2.1.0' });
+    const ok = runPackage(repo);
+    expect(ok.code, ok.err).toBe(0);
+    expect(zipNames(repo)).toContain(`${TOP}/dist/audio/a.mp3`);
   });
 
   it('git のタグを読めない・1 つも無いときは止め、--no-tag-check のときだけ続ける', () => {
